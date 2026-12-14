@@ -357,6 +357,12 @@ pub struct AristotleDB {
 }
 
 impl AristotleDB {
+    /// Runs `f` with exclusive access to the live connection.
+    pub(crate) fn with_conn<R>(&self, f: impl FnOnce(&mut Connection) -> R) -> Result<R, String> {
+        let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        Ok(f(&mut conn))
+    }
+
     pub fn open(db_path: Option<PathBuf>) -> Result<Self, String> {
         let path = db_path.unwrap_or_else(default_db_path);
         if let Some(parent) = path.parent() {
@@ -374,7 +380,7 @@ impl AristotleDB {
         Ok(db)
     }
 
-    fn init_schema(&self) -> Result<(), String> {
+    pub(crate) fn init_schema(&self) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         conn.execute_batch(
             r#"
@@ -525,32 +531,30 @@ impl AristotleDB {
             .map_err(|e| format!("Schema migration error: {e}"))?;
         }
 
-        // Legacy: the flat `category` column was removed; drop it from old databases.
-        let has_category = conn
-            .prepare("PRAGMA table_info(courses)")
-            .and_then(|mut stmt| {
-                let names: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.flatten().collect();
-                Ok(names.iter().any(|n| n == "category"))
-            })
-            .unwrap_or(false);
-        if has_category
-            && let Err(e) = conn.execute("ALTER TABLE courses DROP COLUMN category", [])
-        {
-            eprintln!("Warning: could not drop legacy courses.category column: {e}");
-        }
-
-        // Legacy: the stored `language` column was removed (the tutor auto-detects it).
-        let has_language = conn
-            .prepare("PRAGMA table_info(courses)")
-            .and_then(|mut stmt| {
-                let names: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.flatten().collect();
-                Ok(names.iter().any(|n| n == "language"))
-            })
-            .unwrap_or(false);
-        if has_language
-            && let Err(e) = conn.execute("ALTER TABLE courses DROP COLUMN language", [])
-        {
-            eprintln!("Warning: could not drop legacy courses.language column: {e}");
+        // Legacy columns that were removed from the schema. Dropping them is destructive, so a
+        // verified `pre-migration` backup is taken first; if that fails the columns are left alone.
+        let has_col = |col: &str| {
+            conn.prepare("PRAGMA table_info(courses)")
+                .and_then(|mut stmt| {
+                    let names: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.flatten().collect();
+                    Ok(names.iter().any(|n| n == col))
+                })
+                .unwrap_or(false)
+        };
+        let legacy: Vec<&str> = ["category", "language"].into_iter().filter(|c| has_col(c)).collect();
+        if !legacy.is_empty() {
+            let dir = crate::backup::backup_dir(&self.db_path);
+            match crate::backup::create_from_conn(&conn, &dir, "pre-migration", None) {
+                Ok(b) => {
+                    println!("[aristotle-rs] Pre-migration backup: {}", b["name"].as_str().unwrap_or(""));
+                    for col in legacy {
+                        if let Err(e) = conn.execute(&format!("ALTER TABLE courses DROP COLUMN {col}"), []) {
+                            eprintln!("Warning: could not drop legacy courses.{col} column: {e}");
+                        }
+                    }
+                }
+                Err(e) => eprintln!("Warning: pre-migration backup failed ({e}); leaving legacy courses columns in place"),
+            }
         }
 
         let hcount: i64 = conn

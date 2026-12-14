@@ -160,7 +160,9 @@ const state = {
   providers: null,
   currentCourse: null,
   collapsedCourses: loadCollapsedCourses(),
-  sendingChat: false,
+  chatPending: new Map(), // slug -> user text of the request in flight (one per course)
+  chatDrafts: new Map(), // slug -> unsent text of the chat box
+  openSeq: 0, // bumps on every course open; a late response for an older open is dropped
   bionicMode: false,
   focusMode: false,
   pomoMode: "focus",
@@ -846,9 +848,13 @@ function renderActivity(data) {
 }
 
 async function openCourse(slug) {
+  const seq = ++state.openSeq;
+  stashChatDraft();
   try {
     const course = await api(`/api/courses/${encodeURIComponent(slug)}`);
+    if (seq !== state.openSeq) return; // a newer open won; do not paint this course over it
     state.currentCourse = course;
+    restoreChatDraft(slug);
     state.mapDot = false;
     syncMapDot();
     expandCourses(ancestorSlugs(course));
@@ -868,6 +874,8 @@ function showView(name) {
   $("nav-dashboard").classList.toggle("active", name === "dashboard");
   if (name === "dashboard") {
     if (state.focusMode) setFocusMode(false);
+    stashChatDraft();
+    state.openSeq += 1;
     state.currentCourse = null;
     $("header-context-title").textContent = "Dashboard";
     $("header-context-badge").classList.add("hidden");
@@ -1615,7 +1623,7 @@ function renderChatMessages() {
     return;
   }
 
-  if (!msgs.length) {
+  if (!msgs.length && !state.chatPending.has(c.slug)) {
     container.innerHTML = `
       <div class="msg msg-assistant">
         <div class="msg-meta"><span>Teacher Aristotle</span><span>Ready</span></div>
@@ -1658,8 +1666,9 @@ function renderChatMessages() {
     })
     .join("");
 
-  if (state.sendingChat) {
+  if (state.chatPending.has(c.slug)) {
     container.innerHTML += `
+      <div class="msg msg-user">${escapeHtml(state.chatPending.get(c.slug)).replace(/\n/g, "<br/>")}</div>
       <div class="typing-indicator" aria-label="Tutor is thinking">
         <span class="typing-dot"></span>
         <span class="typing-dot"></span>
@@ -1685,7 +1694,7 @@ function syncChatLock() {
   const locked = Boolean(state.currentCourse?.needs_outline);
   $("chat-input").disabled = locked;
   $("chat-locked-hint").classList.toggle("hidden", !locked);
-  setChatBusy(state.sendingChat);
+  setChatBusy(chatBusyHere());
 }
 
 function renderSkillMap() {
@@ -2049,6 +2058,25 @@ function formatClock(sec) {
 
 // ---------- Chat & Actions ----------
 
+function chatBusyHere() {
+  const slug = state.currentCourse?.slug;
+  return Boolean(slug && state.chatPending.has(slug));
+}
+
+// The chat box keeps a separate unsent text per course.
+function stashChatDraft() {
+  const slug = state.currentCourse?.slug;
+  const input = $("chat-input");
+  if (!slug || !input) return;
+  if (input.value) state.chatDrafts.set(slug, input.value);
+  else state.chatDrafts.delete(slug);
+}
+
+function restoreChatDraft(slug) {
+  const input = $("chat-input");
+  if (input) input.value = state.chatDrafts.get(slug) || "";
+}
+
 function setChatBusy(busy) {
   const off = busy || Boolean(state.currentCourse?.needs_outline);
   $("btn-send-chat").disabled = off;
@@ -2059,13 +2087,12 @@ function setChatBusy(busy) {
 
 async function sendChatMessage(text) {
   const c = state.currentCourse;
-  if (!c || state.sendingChat || c.needs_outline) return false;
+  if (!c || state.chatPending.has(c.slug) || c.needs_outline) return false;
   const trimmed = text.trim();
   if (!trimmed) return false;
 
   const slug = c.slug;
-  state.sendingChat = true;
-  c.messages.push({ role: "user", content: trimmed });
+  state.chatPending.set(slug, trimmed);
   renderChatMessages();
   setChatBusy(true);
 
@@ -2075,7 +2102,7 @@ async function sendChatMessage(text) {
       method: "POST",
       body: JSON.stringify({ message: trimmed }),
     });
-    state.sendingChat = false;
+    state.chatPending.delete(slug);
     const adv = res.applied?.advance || null;
     if (adv) noteAdvance(slug, adv);
     if (state.currentCourse?.slug === slug) {
@@ -2090,17 +2117,19 @@ async function sendChatMessage(text) {
     }
     return true;
   } catch (err) {
-    state.sendingChat = false;
+    state.chatPending.delete(slug);
     if (state.currentCourse?.slug === slug) {
-      const idx = c.messages.findLastIndex((m) => m.role === "user" && m.content === trimmed);
-      if (idx >= 0) c.messages.splice(idx, 1);
       renderChatMessages();
+      if (!$("chat-input").value) $("chat-input").value = trimmed;
+    } else if (!state.chatDrafts.has(slug)) {
+      // The user moved to another course: give the text back to its own course, not this one.
+      state.chatDrafts.set(slug, trimmed);
     }
-    showToast(err.message, true);
+    showToast(`${c.topic}: ${err.message}`, true);
     return false;
   } finally {
-    state.sendingChat = false;
-    setChatBusy(false);
+    state.chatPending.delete(slug);
+    setChatBusy(chatBusyHere());
   }
 }
 
@@ -2255,6 +2284,252 @@ function setSettingsCategory(cat) {
   document.querySelectorAll(".settings-pane").forEach((pane) => {
     pane.classList.toggle("active", pane.id === `settings-cat-${cat}`);
   });
+  if (cat === "data" && !$("modal-settings").classList.contains("hidden")) loadBackups();
+}
+
+// ---------- Data & backups ----------
+
+const backupsUi = { data: null, showAll: false, loading: false, busy: false };
+const BACKUP_KINDS = {
+  auto: "Auto",
+  manual: "Manual",
+  "pre-migration": "Before update",
+  "pre-restore": "Before restore",
+};
+const BACKUP_VISIBLE = 8;
+let reapplyAllPrefs = () => {};
+
+function parseBackupDate(iso) {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+function fmtBackupAbs(iso) {
+  const d = parseBackupDate(iso);
+  if (!d) return String(iso || "");
+  const day = d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+  const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false });
+  return `${day} ${time}`;
+}
+function fmtBackupRel(iso) {
+  const d = parseBackupDate(iso);
+  if (!d) return "";
+  const sec = Math.max(0, Math.round((Date.now() - d.getTime()) / 1000));
+  if (sec < 60) return "just now";
+  const units = [["day", 86400], ["hour", 3600], ["minute", 60]];
+  for (const [name, n] of units) {
+    if (sec >= n) {
+      const v = Math.floor(sec / n);
+      return `${v} ${name}${v === 1 ? "" : "s"} ago`;
+    }
+  }
+  return "";
+}
+function fmtBackupSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(n / 1024))} KB`;
+}
+
+function setDataError(msg) {
+  const el = $("data-error");
+  el.textContent = msg || "";
+  el.classList.toggle("hidden", !msg);
+}
+
+function setDataBusy(on) {
+  backupsUi.busy = on;
+  const pane = $("settings-cat-data");
+  pane.classList.toggle("is-busy", on);
+  pane.setAttribute("aria-busy", on ? "true" : "false");
+  pane.querySelectorAll("button").forEach((b) => { b.disabled = on; });
+  $("modal-settings").dataset.busy = on ? "1" : "0";
+}
+
+async function loadBackups() {
+  if (backupsUi.loading) return;
+  backupsUi.loading = true;
+  const list = $("data-list");
+  if (!backupsUi.data) {
+    list.innerHTML = `<div class="data-state">Loading backups...</div>`;
+  }
+  try {
+    backupsUi.data = await api("/api/backups");
+    setDataError("");
+    renderBackups();
+  } catch (err) {
+    if (!backupsUi.data) {
+      list.innerHTML = `<div class="data-state" role="alert"><span>${escapeHtml(err.message)}</span><button class="btn btn-secondary btn-sm" type="button" data-backup-act="retry">Retry</button></div>`;
+    } else {
+      setDataError(err.message);
+    }
+  } finally {
+    backupsUi.loading = false;
+  }
+}
+
+function renderBackups() {
+  const d = backupsUi.data;
+  if (!d) return;
+  const items = Array.isArray(d.backups) ? d.backups : [];
+  const last = items[0];
+  $("data-status").innerHTML =
+    `<strong>Automatic backups: ${d.auto_enabled ? "on, daily" : "off"}</strong>` +
+    `<span>${last ? `Last backup: ${escapeHtml(fmtBackupRel(last.created_at))} \u00b7 ${escapeHtml(fmtBackupAbs(last.created_at))}` : "No backups yet"}</span>`;
+  $("data-dir").textContent = d.dir || "";
+  const list = $("data-list");
+  if (!items.length) {
+    list.innerHTML = `<p class="data-empty">No backups yet.</p>`;
+    return;
+  }
+  const shown = backupsUi.showAll ? items : items.slice(0, BACKUP_VISIBLE);
+  const rows = shown.map((b) => {
+    const kind = BACKUP_KINDS[b.kind] || b.kind;
+    const cls = b.kind === "manual" ? "badge-violet" : b.kind === "auto" ? "badge-muted" : "badge-warn";
+    const name = escapeHtml(b.name);
+    return `<div class="data-row">
+      <div class="data-row-main">
+        <span class="data-row-date">${escapeHtml(fmtBackupAbs(b.created_at))}</span>
+        <span class="badge ${cls}">${escapeHtml(kind)}</span>
+        <span class="data-row-size">${fmtBackupSize(b.size_bytes)}</span>
+      </div>
+      <div class="data-row-actions">
+        <button class="btn btn-ghost btn-sm" type="button" data-backup-act="download" data-name="${name}">Download</button>
+        <button class="btn btn-ghost btn-sm" type="button" data-backup-act="restore" data-name="${name}">Restore</button>
+        <button class="btn btn-ghost btn-sm btn-danger-text" type="button" data-backup-act="delete" data-name="${name}">Delete</button>
+      </div>
+    </div>`;
+  });
+  let toggle = "";
+  if (items.length > BACKUP_VISIBLE) {
+    toggle = `<button class="btn btn-ghost btn-sm" type="button" data-backup-act="toggle-all">${backupsUi.showAll ? "Show fewer" : `Show all (${items.length})`}</button>`;
+  }
+  list.innerHTML = rows.join("") + toggle;
+}
+
+async function downloadFile(url, fallbackName) {
+  const res = await fetch(url);
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `Download failed (${res.status})`);
+  }
+  const cd = res.headers.get("Content-Disposition") || "";
+  const m = /filename\*=UTF-8''([^;]+)|filename="?([^";]+)"?/i.exec(cd);
+  let filename = fallbackName;
+  if (m) {
+    try { filename = decodeURIComponent(m[1] || m[2]); } catch { filename = m[1] || m[2]; }
+  }
+  const blob = await res.blob();
+  const href = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = href;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 2000);
+  return filename;
+}
+
+async function dataRun(fn) {
+  if (backupsUi.busy) return;
+  setDataBusy(true);
+  setDataError("");
+  try {
+    await fn();
+  } catch (err) {
+    setDataError(err.message);
+  } finally {
+    setDataBusy(false);
+  }
+}
+
+function backupByName(name) {
+  return (backupsUi.data?.backups || []).find((b) => b.name === name);
+}
+
+async function restoreBackup(name) {
+  const b = backupByName(name);
+  const when = b ? fmtBackupAbs(b.created_at) : name;
+  if (!confirm(`Restore the backup from ${when}? Your current data is replaced. A safety backup of the current state is made first.`)) return;
+  await dataRun(async () => {
+    const res = await api("/api/backups/restore", { method: "POST", body: JSON.stringify({ name }) });
+    backupsUi.data = null;
+    resetAfterRestore();
+    showToast(`Backup restored \u2014 ${res.courses ?? 0} courses`);
+    await Promise.all([prefs.load().then((ok) => { if (ok) reapplyAllPrefs(); }), loadDashboard().catch((e) => showToast(e.message, true))]);
+  });
+}
+
+function resetAfterRestore() {
+  $("modal-settings").dataset.busy = "0";
+  ["modal-settings", "modal-course-edit", "modal-diagnostic", "modal-create"].forEach((id) => {
+    $(id)?.classList.add("hidden");
+    if ($(id)) $(id).dataset.busy = "0";
+  });
+  state.currentCourse = null;
+  state.dashboard = null;
+  state.sysLines.clear();
+  showView("dashboard");
+}
+
+async function handleBackupAction(act, name) {
+  if (act === "retry") return loadBackups();
+  if (act === "toggle-all") {
+    backupsUi.showAll = !backupsUi.showAll;
+    return renderBackups();
+  }
+  if (act === "download") {
+    return dataRun(async () => {
+      const fname = await downloadFile(`/api/backups/${encodeURIComponent(name)}/download`, name);
+      showToast(`Downloaded ${fname}`);
+    });
+  }
+  if (act === "restore") return restoreBackup(name);
+  if (act === "delete") {
+    if (!confirm("Delete this backup? This cannot be undone.")) return;
+    return dataRun(async () => {
+      await api(`/api/backups/${encodeURIComponent(name)}`, { method: "DELETE" });
+      backupsUi.data = await api("/api/backups");
+      renderBackups();
+    });
+  }
+}
+
+function bindDataEvents() {
+  $("data-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-backup-act]");
+    if (!btn || btn.disabled || backupsUi.busy) return;
+    handleBackupAction(btn.dataset.backupAct, btn.dataset.name);
+  });
+  $("btn-backup-now").addEventListener("click", () =>
+    dataRun(async () => {
+      await api("/api/backups", { method: "POST", body: "{}" });
+      showToast("Backup created");
+      backupsUi.data = await api("/api/backups");
+      renderBackups();
+    }),
+  );
+  $("btn-export-json").addEventListener("click", () =>
+    dataRun(async () => {
+      const fname = await downloadFile("/api/export.json", "aristotle-export.json");
+      showToast(`Exported ${fname} (Downloads)`);
+    }),
+  );
+  $("btn-data-copy").addEventListener("click", async () => {
+    const text = $("data-dir").textContent;
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("Path copied");
+    } catch {
+      const r = document.createRange();
+      r.selectNodeContents($("data-dir"));
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(r);
+      showToast("Press Ctrl/Cmd+C to copy the path", true);
+    }
+  });
 }
 
 function openSettingsModal(defaultCat = "ai") {
@@ -2281,6 +2556,7 @@ function openSettingsModal(defaultCat = "ai") {
   }
   setSettingsCategory(defaultCat);
   $("modal-settings").classList.remove("hidden");
+  if (defaultCat === "data") loadBackups();
 }
 
 function renderSettingsParentSelect() {
@@ -3561,6 +3837,7 @@ function bindEvents() {
   $("btn-dash-course").addEventListener("click", () => openCreateModal());
   $("btn-dash-onboard").addEventListener("click", openOnboardingModal);
   $("btn-export-anki").addEventListener("click", downloadAnkiCsv);
+  bindDataEvents();
 
   bindDiagnosticEvents();
 
@@ -3842,9 +4119,12 @@ function bindEvents() {
     const input = $("chat-input");
     const txt = input.value;
     if (!txt.trim()) return;
+    const slug = state.currentCourse?.slug;
     input.value = "";
+    if (slug) state.chatDrafts.delete(slug);
     sendChatMessage(txt).then((ok) => {
-      if (!ok && !input.value) input.value = txt;
+      // Rejected before sending (busy or locked): put the text back, but only in its own course.
+      if (!ok && state.currentCourse?.slug === slug && !state.chatPending.has(slug) && !input.value) input.value = txt;
     });
   });
 
@@ -4071,6 +4351,7 @@ async function init() {
       syncNotifySettings();
       state.collapsedCourses = loadCollapsedCourses();
     });
+  reapplyAllPrefs = applyAllPrefs;
   initReadingPanel();
   applyAllPrefs(); // from the localStorage cache
   bindEvents();

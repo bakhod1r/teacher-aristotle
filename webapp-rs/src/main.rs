@@ -1,4 +1,5 @@
 mod ai;
+mod backup;
 mod db;
 
 use crate::ai::{
@@ -29,6 +30,7 @@ const APP_JS: &str = include_str!("../static/app.js");
 
 struct AppState {
     db: AristotleDB,
+    auto_backup: bool,
     http: Client,
 }
 
@@ -1064,56 +1066,159 @@ async fn api_pomodoro_complete(State(st): State<SharedState>, Json(body): Json<V
 
 // ---------- Main ----------
 
-fn fail_arg(msg: &str) -> ! {
+const USAGE: &str = "\
+teacher-aristotle-web - Mastery Learning Studio (local web app)
+
+USAGE:
+    teacher-aristotle-web [OPTIONS]
+
+OPTIONS:
+    --host <addr>     Address to bind                 (default: 127.0.0.1)
+    --port <port>     TCP port to listen on           (default: 3847)
+    --db <path>       SQLite database file            (default: $TEACHER_ARISTOTLE_DB, else
+                                                       $TEACHER_ARISTOTLE_DIR/aristotle.db,
+                                                       else ~/.teacher-aristotle/aristotle.db)
+    --no-backup       Disable automatic backups (for tests/scratch databases)
+    -h, --help        Print this help and exit
+    -V, --version     Print version and exit
+
+ENVIRONMENT:
+    TEACHER_ARISTOTLE_DB     Database path (the --db flag wins)
+    TEACHER_ARISTOTLE_DIR    Data directory used when no DB path is given
+    TEACHER_ARISTOTLE_TODAY  Override today's date (YYYY-MM-DD), for testing
+
+BACKUPS:
+    Stored in <db directory>/backups/ (auto, manual, pre-migration, pre-restore).
+";
+
+#[derive(Debug, PartialEq)]
+struct Config {
+    host: String,
+    port: u16,
+    db: Option<PathBuf>,
+    backup: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Cli {
+    Run(Config),
+    Help,
+    Version,
+}
+
+/// Parses command-line arguments (without argv[0]). `env_db` is the `TEACHER_ARISTOTLE_DB` fallback.
+fn parse_args<I: IntoIterator<Item = String>>(args: I, env_db: Option<String>) -> Result<Cli, String> {
+    let mut cfg = Config { host: "127.0.0.1".to_string(), port: 3847, db: None, backup: true };
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Cli::Help),
+            "-V" | "--version" => return Ok(Cli::Version),
+            "--no-backup" => cfg.backup = false,
+            "--host" => cfg.host = args.next().ok_or("--host requires a value")?,
+            "--port" => {
+                let v = args.next().ok_or("--port requires a value")?;
+                cfg.port = v.parse::<u16>().map_err(|_| "--port must be an integer between 0 and 65535".to_string())?;
+            }
+            "--db" => {
+                let v = args.next().ok_or("--db requires a value")?;
+                if v.trim().is_empty() {
+                    return Err("--db requires a non-empty path".to_string());
+                }
+                cfg.db = Some(PathBuf::from(v));
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    if cfg.db.is_none() {
+        cfg.db = env_db.filter(|p| !p.trim().is_empty()).map(PathBuf::from);
+    }
+    Ok(Cli::Run(cfg))
+}
+
+fn die(msg: &str, code: i32) -> ! {
     eprintln!("[aristotle-rs] error: {msg}");
-    std::process::exit(2);
+    std::process::exit(code);
 }
 
 #[tokio::main]
 async fn main() {
-    let mut host = "127.0.0.1".to_string();
-    let mut port: u16 = 3847;
-    let mut db_override: Option<PathBuf> = None;
-
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--host" => {
-                match args.next() {
-                    Some(h) => host = h,
-                    None => fail_arg("--host requires a value"),
-                }
-            }
-            "--port" => {
-                match args.next().map(|p| p.parse::<u16>()) {
-                    Some(Ok(n)) => port = n,
-                    Some(Err(_)) => fail_arg("--port must be an integer between 0 and 65535"),
-                    None => fail_arg("--port requires a value"),
-                }
-            }
-            "--db" => {
-                if let Some(p) = args.next() {
-                    db_override = Some(PathBuf::from(p));
-                }
-            }
-            _ => {}
+    let cfg = match parse_args(std::env::args().skip(1), std::env::var("TEACHER_ARISTOTLE_DB").ok()) {
+        Ok(Cli::Help) => {
+            print!("{USAGE}");
+            return;
         }
-    }
+        Ok(Cli::Version) => {
+            println!("teacher-aristotle-web {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Ok(Cli::Run(c)) => c,
+        Err(e) => {
+            eprintln!("[aristotle-rs] error: {e}\nTry 'teacher-aristotle-web --help' for usage.");
+            std::process::exit(2);
+        }
+    };
+    let host = cfg.host.clone();
 
-    let db = AristotleDB::open(db_override).expect("Failed to initialize SQLite database");
+    // 1. Bind first: a taken port must never touch the database.
+    let addr: SocketAddr = match format!("{host}:{}", cfg.port).parse() {
+        Ok(a) => a,
+        Err(_) => {
+            eprintln!("[aristotle-rs] error: invalid bind address {host}:{}\nTry 'teacher-aristotle-web --help' for usage.", cfg.port);
+            std::process::exit(2);
+        }
+    };
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => die(&format!("cannot bind {addr}: {e} (is another instance running?)"), 1),
+    };
+
+    // 2. Only now open the database and migrate.
+    let db = match AristotleDB::open(cfg.db) {
+        Ok(db) => db,
+        Err(e) => die(&format!("cannot open database: {e}"), 1),
+    };
     let imported = db.import_legacy_json_dir(None);
     if !imported.is_empty() {
         println!("[aristotle-rs] Imported legacy JSON courses: {}", imported.join(", "));
     }
+    println!("[aristotle-rs] Teacher Aristotle {}", env!("CARGO_PKG_VERSION"));
     println!("[aristotle-rs] SQLite DB: {}", db.db_path.display());
+    if cfg.backup {
+        println!("[aristotle-rs] Backups: {} (automatic)", backup::backup_dir(&db.db_path).display());
+    } else {
+        println!("[aristotle-rs] Automatic backups disabled (--no-backup)");
+    }
 
     let state = Arc::new(AppState {
         db,
+        auto_backup: cfg.backup,
         http: Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("HTTP client"),
     });
+
+    if cfg.backup {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let dir = backup::backup_dir(&st.db.db_path);
+            let mut first = true;
+            loop {
+                let due = !first || backup::auto_due(&dir);
+                first = false;
+                if due {
+                    let st2 = st.clone();
+                    match tokio::task::spawn_blocking(move || backup::create(&st2.db, "auto")).await {
+                        Ok(Ok(b)) => println!("[aristotle-rs] Automatic backup: {}", b["name"].as_str().unwrap_or("")),
+                        Ok(Err(e)) => eprintln!("[aristotle-rs] warning: automatic backup failed: {e}"),
+                        Err(e) => eprintln!("[aristotle-rs] warning: automatic backup task failed: {e}"),
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
+            }
+        });
+    }
 
     let app = Router::new()
         .route("/", get(serve_index))
@@ -1150,13 +1255,103 @@ async fn main() {
         .route("/api/habits/{id}/toggle", post(api_toggle_habit))
         .route("/api/habits/{id}", delete(api_delete_habit))
         .route("/api/pomodoro/complete", post(api_pomodoro_complete))
+        .route("/api/backups", get(api_backups_list).post(api_backups_create))
+        .route("/api/backups/restore", post(api_backups_restore))
+        .route("/api/backups/{name}", delete(api_backups_delete))
+        .route("/api/backups/{name}/download", get(api_backups_download))
+        .route("/api/export.json", get(api_export_json))
         .layer(middleware::from_fn_with_state(Arc::new(host.clone()), local_guard))
         .with_state(state);
 
-    let addr: SocketAddr = format!("{host}:{port}").parse().expect("Invalid bind address");
-    println!("[aristotle-rs] Rust server running at http://{addr}");
-    let listener = tokio::net::TcpListener::bind(addr).await.expect("Failed to bind port");
-    axum::serve(listener, app).await.expect("Server error");
+    println!("[aristotle-rs] URL: http://{addr}");
+    if let Err(e) = axum::serve(listener, app).await {
+        die(&format!("server error: {e}"), 1);
+    }
+}
+
+// ---------- Backups & export ----------
+
+fn backup_err(e: backup::BackupError) -> Response {
+    match e {
+        backup::BackupError::BadName => err_resp(StatusCode::BAD_REQUEST, "Invalid backup name"),
+        backup::BackupError::NotFound => err_resp(StatusCode::NOT_FOUND, "Backup not found"),
+        backup::BackupError::Other(m) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, m),
+    }
+}
+
+async fn api_backups_list(State(st): State<SharedState>) -> Json<Value> {
+    let dir = backup::backup_dir(&st.db.db_path);
+    Json(json!({
+        "dir": dir.display().to_string(),
+        "auto_enabled": st.auto_backup,
+        "backups": backup::list(&dir),
+    }))
+}
+
+async fn api_backups_create(State(st): State<SharedState>) -> Response {
+    let st2 = st.clone();
+    match tokio::task::spawn_blocking(move || backup::create(&st2.db, "manual")).await {
+        Ok(Ok(b)) => Json(json!({ "backup": b })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn api_backups_restore(State(st): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let st2 = st.clone();
+    let n2 = name.clone();
+    match tokio::task::spawn_blocking(move || backup::restore(&st2.db, &n2)).await {
+        Ok(Ok((safety, courses))) => {
+            Json(json!({ "ok": true, "restored": name, "safety_backup": safety, "courses": courses })).into_response()
+        }
+        Ok(Err(e)) => backup_err(e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn api_backups_delete(State(st): State<SharedState>, AxumPath(name): AxumPath<String>) -> Response {
+    match backup::delete(&backup::backup_dir(&st.db.db_path), &name) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => backup_err(e),
+    }
+}
+
+async fn api_backups_download(State(st): State<SharedState>, AxumPath(name): AxumPath<String>) -> Response {
+    let dir = backup::backup_dir(&st.db.db_path);
+    let path = match backup::resolve(&dir, &name) {
+        Ok(p) => p,
+        Err(e) => return backup_err(e),
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "application/vnd.sqlite3".to_string()),
+                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => backup_err(backup::BackupError::NotFound),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn api_export_json(State(st): State<SharedState>) -> Response {
+    match backup::export_all(&st.db) {
+        Ok(v) => {
+            let fname = format!("teacher-aristotle-export-{}.json", chrono::Local::now().format("%Y-%m-%d"));
+            (
+                [
+                    (header::CONTENT_TYPE, "application/json".to_string()),
+                    (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{fname}\"")),
+                ],
+                serde_json::to_string_pretty(&v).unwrap_or_default(),
+            )
+                .into_response()
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 #[cfg(test)]
@@ -1175,6 +1370,25 @@ mod tests {
     }
 
     use super::*;
+
+    fn pa(v: &[&str]) -> Result<Cli, String> {
+        parse_args(v.iter().map(|s| (*s).to_string()), None)
+    }
+
+    #[test]
+    fn cli_parsing() {
+        assert_eq!(pa(&["--help"]), Ok(Cli::Help));
+        assert_eq!(pa(&["--port", "1", "-V"]), Ok(Cli::Version));
+        assert!(pa(&["--bogus"]).is_err());
+        assert!(pa(&["--db"]).is_err());
+        assert!(pa(&["--port", "x"]).is_err());
+        let Ok(Cli::Run(c)) = pa(&["--db", "a.db", "--no-backup", "--port", "9"]) else { panic!() };
+        assert_eq!((c.port, c.backup, c.db), (9, false, Some(PathBuf::from("a.db"))));
+        let Ok(Cli::Run(c)) = parse_args(Vec::<String>::new(), Some("env.db".into())) else { panic!() };
+        assert_eq!(c.db, Some(PathBuf::from("env.db")));
+        let Ok(Cli::Run(c)) = parse_args(["--db".to_string(), "flag.db".to_string()], Some("env.db".into())) else { panic!() };
+        assert_eq!(c.db, Some(PathBuf::from("flag.db")));
+    }
 
     #[test]
     fn guard_allows_local_and_same_origin() {
