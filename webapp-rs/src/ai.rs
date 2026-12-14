@@ -646,6 +646,7 @@ TEACHING RULES:
    Valid kinds: "check", "apply", "lab", "surprise", "review", "edge", "teachback".
    Include "result" ONLY when the student's last message was an answer to a question you asked. If the student asked a question, requested an explanation, or just said "continue", do NOT include "result" (terms alone are fine); omit the tag entirely when nothing was graded and no new term was introduced.
    Optional "gap_id": an integer. When the student's answer addresses one of the open gaps listed above (Gap #<id>), set "gap_id" to that id: a correct answer counts toward closing it (2 in a row), a wrong or partial answer resets it. For a wrong/partial answer that reveals a NEW misunderstanding, put a short description in "gap" instead (and leave "gap_id" null).
+4. FOCUS MOVES AUTOMATICALLY: the app moves the Current Focus Unit to the next unit once a unit is mastered. When the Current Focus Unit differs from the unit discussed in the previous turns, open the new unit with a two-to-three sentence concept and one question, and never announce scores yourself.
 "#,
         course["topic"].as_str().unwrap_or(""),
         course["goal"].as_str().filter(|s| !s.is_empty()).unwrap_or("Mastery"),
@@ -803,6 +804,59 @@ Return ONLY valid JSON:
         return (out, format!("ai:{prov}/{used_m}"));
     }
     (fallback_course_modules(topic), "template".into())
+}
+
+/// Template unit names used when the LLM cannot split a module.
+pub fn fallback_unit_names(module_name: &str) -> Vec<String> {
+    vec![
+        format!("{module_name}: Core Concept"),
+        format!("{module_name}: Practical Application"),
+        format!("{module_name}: Edge Cases & Trade-offs"),
+    ]
+}
+
+/// Parses `{"units": [..]}` into 3-5 cleaned unit names (None when fewer than 3 usable names).
+pub fn parse_unit_names(parsed: &Value) -> Option<Vec<String>> {
+    let arr = parsed["units"].as_array().or_else(|| parsed.as_array())?;
+    let names: Vec<String> = arr
+        .iter()
+        .filter_map(|u| u.as_str().or_else(|| u["name"].as_str()))
+        .map(|s| truncate_chars(s.trim(), 120).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(5)
+        .collect();
+    (names.len() >= 3).then_some(names)
+}
+
+/// Generates 3-5 unit names for an empty module; falls back to template names.
+pub async fn generate_unit_names(
+    http: &Client,
+    db: &AristotleDB,
+    topic: &str,
+    path: &[String],
+    module_name: &str,
+    other_modules: &[String],
+) -> Vec<String> {
+    let prompt = format!(
+        r#"Split one module of a course into bite-sized units.
+Course topic: {topic}
+Course path: {}
+Module to split: {module_name}
+Other modules (context only, do not overlap them): {}
+Design 3-5 units, one idea each, in learning order. Write every unit title in the same language as the course topic.
+
+Return ONLY valid JSON: {{"units": ["Unit 1", "Unit 2", "Unit 3"]}}"#,
+        if path.is_empty() { "(top level)".to_string() } else { path.join(" > ") },
+        if other_modules.is_empty() { "(none)".to_string() } else { other_modules.join("; ") },
+    );
+    let turns = vec![ChatTurn { role: "user".into(), content: prompt }];
+    if let Ok((raw, _, _)) = call_llm(http, db, "You are a curriculum architect. Output strict JSON only.", &turns, None, None, true, "plan").await
+        && let Some(parsed) = extract_json_block(&raw)
+        && let Some(names) = parse_unit_names(&parsed)
+    {
+        return names;
+    }
+    fallback_unit_names(module_name)
 }
 
 pub struct CourseSpec {

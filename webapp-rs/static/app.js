@@ -6,6 +6,7 @@ const prefs = (() => {
   const TYPES = {
     theme: "s", read_font: "s", read_size: "n", read_margin: "n", read_bold: "b", bionic: "b",
     focus: "b", sidebar_collapsed: "b", inspector_width: "n", inspector_min: "b", collapsed_courses: "a",
+    notify_enabled: "b", notify_away_minutes: "n",
   };
   const mem = {};
   const pending = {};
@@ -174,6 +175,12 @@ const state = {
   obStep: 1,
   obBusy: false,
   outlineBusy: new Set(), // course slugs whose outline is being generated right now
+  splitBusy: new Set(), // "slug:moduleNo" whose units are being generated right now
+  sysLines: new Map(), // slug -> [{ after, text }] client-only chat lines (not saved by the server)
+  masteredUnits: new Set(), // "slug:unitCode" just mastered in this session
+  doneModules: new Set(), // "slug:moduleNo" just completed in this session
+  mapFlash: null, // { slug, unit } pending highlight of the new focus unit
+  mapDot: false, // Skill Map tab has news while another tab is open
 };
 
 // ---------- Utilities ----------
@@ -302,6 +309,152 @@ function showToast(msg, isError = false) {
   el.classList.remove("hidden");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add("hidden"), 3600);
+}
+
+// ---------- Notifications ----------
+
+const APP_NAME = "Teacher Aristotle";
+
+const notify = (() => {
+  const supported = () => typeof Notification !== "undefined";
+  const permission = () => (supported() ? Notification.permission : "unsupported");
+  const enabled = () => prefs.get("notify_enabled", false) === true;
+  const awayMinutes = () => {
+    const n = Number(prefs.get("notify_away_minutes", 10));
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const away = { hiddenAt: 0, fired: false, timer: null, poll: null };
+
+  function system(title, body, { tag, onClick } = {}) {
+    try {
+      const n = new Notification(title, { body, tag });
+      n.onclick = () => {
+        window.focus();
+        n.close();
+        if (onClick) onClick();
+      };
+      return true;
+    } catch {
+      return false; // some browsers refuse the constructor (e.g. Android Chrome)
+    }
+  }
+
+  // System notification only while the page is hidden; otherwise an in-app toast.
+  function send(title, body, opts = {}) {
+    if (enabled() && permission() === "granted" && document.hidden && system(title, body, opts)) return;
+    showToast(title === APP_NAME ? body : `${title}: ${body}`);
+  }
+
+  async function request() {
+    if (!supported()) return "unsupported";
+    try {
+      return await Notification.requestPermission();
+    } catch {
+      return Notification.permission;
+    }
+  }
+
+  function awayStop() {
+    clearTimeout(away.timer);
+    clearInterval(away.poll);
+    away.timer = away.poll = null;
+  }
+
+  function awayMessage() {
+    if (state.pomoRunning) return null; // probably working: stay quiet
+    const modalOpen = !$("modal-diagnostic").classList.contains("hidden");
+    let slug = "";
+    let progress = null;
+    if (modalOpen && dg.phase === "questions" && dg.questions.length) {
+      slug = dg.slug;
+      progress = { answered: dgAnsweredCount(), total: dg.questions.length };
+    } else if (state.currentCourse?.diag_progress) {
+      slug = state.currentCourse.slug;
+      progress = state.currentCourse.diag_progress;
+    }
+    if (progress) {
+      const total = Number(progress.total) || 0;
+      const answered = Math.min(Number(progress.answered) || 0, total);
+      return {
+        body: `Level check paused — ${answered} of ${total} answered, ${total - answered} left`,
+        tag: `away-${slug}`,
+        onClick: async () => {
+          if (state.currentCourse?.slug !== slug) await openCourse(slug);
+          if (state.currentCourse?.slug === slug) openDiagnostic(slug, state.currentCourse.topic);
+        },
+      };
+    }
+    const c = state.currentCourse;
+    if (c?.pending_question) {
+      return { body: `${c.topic}: a question is waiting for your answer`, tag: `away-${c.slug}`, onClick: () => openCourse(c.slug) };
+    }
+    return null;
+  }
+
+  // Timestamp based, so a throttled background tab still fires on the next poll.
+  function awayCheck() {
+    if (!document.hidden) return awayStop();
+    const ms = awayMinutes() * 60000;
+    if (away.fired || !ms || Date.now() - away.hiddenAt < ms - 500) return;
+    away.fired = true; // one reminder per absence
+    awayStop();
+    const m = awayMessage();
+    if (m) send(APP_NAME, m.body, { tag: m.tag, onClick: m.onClick });
+  }
+
+  function onVisibility() {
+    awayStop();
+    if (!document.hidden) return;
+    if (!enabled() || permission() !== "granted" || !awayMinutes()) return;
+    away.hiddenAt = Date.now();
+    away.fired = false;
+    away.poll = setInterval(awayCheck, 30000);
+    away.timer = setTimeout(awayCheck, awayMinutes() * 60000);
+  }
+
+  return { supported, permission, enabled, request, send, system, onVisibility };
+})();
+
+function syncNotifySettings() {
+  const on = notify.enabled();
+  $("notify-toggle")?.setAttribute("aria-checked", on ? "true" : "false");
+  const sel = $("notify-away-select");
+  if (sel) {
+    sel.value = String(prefs.get("notify_away_minutes", 10));
+    sel.disabled = !on;
+  }
+  const perm = notify.permission();
+  const labels = { granted: "allowed", denied: "blocked", default: "not asked yet", unsupported: "not supported here" };
+  const st = $("notify-permission");
+  if (st) st.textContent = `Browser permission: ${labels[perm] || perm}`;
+  const test = $("btn-notify-test");
+  if (test) test.disabled = !on || perm !== "granted";
+}
+
+function showNotifyHelp(msg) {
+  const el = $("notify-help");
+  if (!el) return;
+  el.textContent = msg || "";
+  el.classList.toggle("hidden", !msg);
+}
+
+async function setNotifyEnabled(on) {
+  showNotifyHelp("");
+  if (on) {
+    const perm = await notify.request();
+    if (perm !== "granted") {
+      prefs.set("notify_enabled", false);
+      syncNotifySettings();
+      showNotifyHelp(
+        perm === "unsupported"
+          ? "This browser does not support desktop notifications."
+          : "Notifications are blocked in the browser. Allow them for this site in the browser's site settings, then turn this on again."
+      );
+      return;
+    }
+  }
+  prefs.set("notify_enabled", on);
+  syncNotifySettings();
 }
 
 async function api(path, options = {}) {
@@ -696,6 +849,8 @@ async function openCourse(slug) {
   try {
     const course = await api(`/api/courses/${encodeURIComponent(slug)}`);
     state.currentCourse = course;
+    state.mapDot = false;
+    syncMapDot();
     expandCourses(ancestorSlugs(course));
     applyCourseDuration(course);
     showView("course");
@@ -978,13 +1133,25 @@ function populateParentSelect(selectEl, { exclude = new Set(), selected = "" } =
 
 // ---------- Render: Sidebar & Dashboard ----------
 
+const SB_ICONS = {
+  more: `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"></circle><circle cx="12" cy="12" r="1.8"></circle><circle cx="19" cy="12" r="1.8"></circle></svg>`,
+  chevron: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"></polyline></svg>`,
+  add: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>`,
+  check: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>`,
+  settings: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"></line><line x1="4" y1="12" x2="20" y2="12"></line><line x1="4" y1="18" x2="20" y2="18"></line><circle cx="9" cy="6" r="2" fill="var(--color-card)"></circle><circle cx="15" cy="12" r="2" fill="var(--color-card)"></circle><circle cx="8" cy="18" r="2" fill="var(--color-card)"></circle></svg>`,
+  trash: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>`,
+};
+
 function renderSidebarCourses() {
+  closeSbMenu(false);
+  const list = $("sidebar-courses");
+  const scrollTop = list.scrollTop;
   const courses = state.dashboard?.courses || [];
   $("sidebar-course-count").textContent = String(courses.length);
   const activeSlug = state.currentCourse?.slug;
 
   if (!courses.length) {
-    $("sidebar-courses").innerHTML = `<div style="padding: 8px; font-size: 12.5px; color: var(--color-muted-foreground);">No courses yet. Click New course.</div>`;
+    list.innerHTML = `<div class="sb-empty">No courses yet.</div>`;
     return;
   }
 
@@ -997,37 +1164,224 @@ function renderSidebarCourses() {
     const open = !state.collapsedCourses.has(c.slug);
     const pct = rollupOf(c);
     const name = escapeHtml(c.topic);
+    const slug = escapeHtml(c.slug);
+    const target = Number(c.target) || 80;
+    const due = Number(c.due_count) || 0;
     const toggle = kids.length
-      ? `<button class="sb-toggle ${open ? "open" : ""}" type="button" data-toggle-course="${escapeHtml(c.slug)}" aria-expanded="${open ? "true" : "false"}" aria-label="${open ? "Collapse" : "Expand"} ${name}">
-           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"></polyline></svg>
-         </button>`
+      ? `<button class="sb-toggle ${open ? "open" : ""}" type="button" data-toggle-course="${slug}" aria-expanded="${open ? "true" : "false"}" aria-label="${open ? "Collapse" : "Expand"} ${name}">${SB_ICONS.chevron}</button>`
       : `<span class="sb-toggle-spacer" aria-hidden="true"></span>`;
+    let meta;
+    if (c.diag_progress) {
+      meta = `<span class="sb-meta" title="Level check in progress">${Number(c.diag_progress.answered) || 0}/${Number(c.diag_progress.total) || 0}</span>`;
+    } else if (c.needs_outline) {
+      meta = `<span class="sb-meta sb-meta-new">New</span>`;
+    } else {
+      meta = `<span class="sb-meta ${pct >= target ? "sb-meta-hit" : ""}">${pct}%</span>`;
+    }
+    const dot = due > 0
+      ? `<span class="sb-due" title="${due} review${due === 1 ? "" : "s"} due"><span class="sr-only">${due} review${due === 1 ? "" : "s"} due</span></span>`
+      : "";
+    const bar = c.needs_outline ? "" : `<span class="sb-bar" aria-hidden="true"><span style="width:${pct}%"></span></span>`;
     const childrenHtml = kids.length && open ? `<div class="sb-kids">${kids.map(renderNode).join("")}</div>` : "";
     return `
       <div class="sb-node">
-        <div class="sb-row">
+        <div class="sb-row ${c.slug === activeSlug ? "active" : ""}">
           ${toggle}
-          <button class="sidebar-course-item ${c.slug === activeSlug ? "active" : ""}" type="button" data-open-course="${escapeHtml(c.slug)}" title="${name}">
-            <div class="sidebar-course-top">
-              <span class="sidebar-course-name">${name}</span>
-              ${c.diag_progress ? `<span class="sidebar-course-diag" title="Level check in progress">${Number(c.diag_progress.answered) || 0}/${Number(c.diag_progress.total) || 0}</span>` : ""}
-              ${c.needs_outline ? `<span class="sidebar-course-noout">No outline</span>` : `<span class="sidebar-course-pct">${pct}%</span>`}
-            </div>
-            <div class="sidebar-course-bar" aria-hidden="true">
-              <span style="width:${c.needs_outline ? 0 : pct}%"></span>
-            </div>
+          <button class="sb-item ${c.slug === activeSlug ? "active" : ""}" type="button" data-open-course="${slug}" title="${name}">
+            <span class="sb-line">
+              <span class="sb-title">${name}</span>
+              <span class="sb-meta-slot">${dot}${meta}</span>
+            </span>
+            ${bar}
           </button>
-          <button class="sb-add" type="button" data-add-child="${escapeHtml(c.slug)}" title="Add sub-course under ${name}" aria-label="Add sub-course under ${name}">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true">
-              <line x1="12" y1="5" x2="12" y2="19"></line>
-              <line x1="5" y1="12" x2="19" y2="12"></line>
-            </svg>
-          </button>
+          <button class="sb-more" type="button" data-more-course="${slug}" aria-label="More actions for ${name}" aria-haspopup="menu" aria-expanded="false">${SB_ICONS.more}</button>
         </div>
         ${childrenHtml}
       </div>`;
   };
-  $("sidebar-courses").innerHTML = tree.roots.map(renderNode).join("");
+  list.innerHTML = tree.roots.map(renderNode).join("");
+  list.scrollTop = scrollTop;
+}
+
+// ---------- Sidebar course menu (single shared popover) ----------
+
+const sbMenu = { el: null, btn: null };
+
+function closeSbMenu(returnFocus = false) {
+  const { el, btn } = sbMenu;
+  if (!el) return;
+  el.remove();
+  sbMenu.el = null;
+  sbMenu.btn = null;
+  if (btn && btn.isConnected) {
+    btn.setAttribute("aria-expanded", "false");
+    btn.closest(".sb-row")?.classList.remove("menu-open");
+    if (returnFocus) btn.focus();
+  }
+}
+
+function openSbMenu(btn, focusFirst) {
+  closeSbMenu(false);
+  const slug = btn.dataset.moreCourse;
+  const c = (state.dashboard?.courses || []).find((x) => x.slug === slug);
+  if (!c) return;
+  const items = [{ action: "add", icon: SB_ICONS.add, label: "Add sub-course" }];
+  if (!c.is_container) {
+    const label = c.needs_outline
+      ? (c.diag_progress ? "Continue level check" : "Check my level")
+      : (c.diag_progress ? "Continue placement check" : "Placement check");
+    items.push({ action: "check", icon: SB_ICONS.check, label });
+  }
+  items.push({ action: "settings", icon: SB_ICONS.settings, label: "Course settings" });
+  const menu = document.createElement("div");
+  menu.className = "sb-menu";
+  menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", `Actions for ${c.topic}`);
+  menu.dataset.slug = slug;
+  const itemHtml = (it, cls = "") =>
+    `<button class="sb-menu-item ${cls}" type="button" role="menuitem" tabindex="-1" data-menu-action="${it.action}">${it.icon}<span>${escapeHtml(it.label)}</span></button>`;
+  menu.innerHTML =
+    items.map((it) => itemHtml(it)).join("") +
+    `<div class="sb-menu-sep" role="separator"></div>` +
+    itemHtml({ action: "delete", icon: SB_ICONS.trash, label: "Delete course" }, "danger");
+  document.body.appendChild(menu);
+
+  const r = btn.getBoundingClientRect();
+  const mw = menu.offsetWidth;
+  const mh = menu.offsetHeight;
+  const gap = 4;
+  let top = r.bottom + gap;
+  if (top + mh > window.innerHeight - 8) top = Math.max(8, r.top - gap - mh);
+  let left = r.right - mw;
+  left = Math.max(8, Math.min(left, window.innerWidth - mw - 8));
+  menu.style.top = `${top}px`;
+  menu.style.left = `${left}px`;
+
+  sbMenu.el = menu;
+  sbMenu.btn = btn;
+  btn.setAttribute("aria-expanded", "true");
+  btn.closest(".sb-row")?.classList.add("menu-open");
+  if (focusFirst) menu.querySelector("[role=menuitem]")?.focus();
+}
+
+async function runSbMenuAction(action, slug) {
+  closeSbMenu(false);
+  if (action === "add") {
+    closeMobileSidebar();
+    openCreateModal(slug);
+    return;
+  }
+  if (action === "check") {
+    if (state.currentCourse?.slug !== slug) await openCourse(slug);
+    const cur = state.currentCourse;
+    if (cur?.slug === slug) openDiagnostic(slug, cur.topic);
+    return;
+  }
+  await openCourse(slug);
+  if (state.currentCourse?.slug !== slug) return;
+  if (action === "settings") openSettingsModal("course");
+  else if (action === "delete") $("btn-delete-course")?.click();
+}
+
+function bindSidebarMenu() {
+  document.addEventListener("click", (e) => {
+    const moreBtn = e.target.closest("[data-more-course]");
+    if (moreBtn) {
+      e.stopPropagation();
+      if (sbMenu.btn === moreBtn) closeSbMenu(false);
+      else openSbMenu(moreBtn, e.detail === 0);
+      return;
+    }
+    const item = e.target.closest(".sb-menu-item");
+    if (item && sbMenu.el) {
+      runSbMenuAction(item.dataset.menuAction, sbMenu.el.dataset.slug);
+      return;
+    }
+    if (sbMenu.el && !e.target.closest(".sb-menu")) closeSbMenu(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    const moreBtn = e.target.closest?.("[data-more-course]");
+    if (moreBtn && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      openSbMenu(moreBtn, true);
+      return;
+    }
+    if (!sbMenu.el) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeSbMenu(true);
+      return;
+    }
+    if (!e.target.closest(".sb-menu")) return;
+    const items = Array.from(sbMenu.el.querySelectorAll("[role=menuitem]"));
+    const i = items.indexOf(document.activeElement);
+    let next = null;
+    if (e.key === "ArrowDown") next = items[(i + 1) % items.length];
+    else if (e.key === "ArrowUp") next = items[(i - 1 + items.length) % items.length];
+    else if (e.key === "Home") next = items[0];
+    else if (e.key === "End") next = items[items.length - 1];
+    else if (e.key === "Tab") {
+      closeSbMenu(true);
+      return;
+    }
+    if (next) {
+      e.preventDefault();
+      next.focus();
+    }
+  }, true);
+  $("sidebar").addEventListener("scroll", () => closeSbMenu(false), true);
+  window.addEventListener("resize", () => closeSbMenu(false));
+}
+
+function renderResume(courses) {
+  const el = $("resume-block");
+  if (!el) return;
+  const all = [];
+  const seen = new Set();
+  const walk = (list) => {
+    for (const c of list || []) {
+      if (!c || !c.slug || seen.has(c.slug)) continue;
+      seen.add(c.slug);
+      all.push(c);
+      if (Array.isArray(c.children)) walk(c.children.filter((k) => k && typeof k === "object"));
+    }
+  };
+  walk(courses);
+  const items = [];
+  for (const c of all) {
+    if (c.diag_progress) {
+      const total = Number(c.diag_progress.total) || 0;
+      const answered = Math.min(Number(c.diag_progress.answered) || 0, total);
+      items.push({ c, attr: "data-check-level", label: `${c.needs_outline ? "Level check" : "Placement check"} · ${answered} of ${total} answered` });
+    } else if (c.pending_question) {
+      items.push({ c, attr: "data-open-course", label: "Question waiting" });
+    } else if (Number(c.due_count) > 0) {
+      items.push({ c, attr: "data-open-course", label: `${c.due_count} review${c.due_count === 1 ? "" : "s"} due` });
+    }
+  }
+  const ts = (c) => {
+    const t = c.last_message_at ? Date.parse(c.last_message_at) : NaN;
+    return Number.isFinite(t) ? t : -Infinity;
+  };
+  items.sort((a, b) => ts(b.c) - ts(a.c));
+  const top = items.slice(0, 3);
+  el.classList.toggle("hidden", !top.length);
+  el.innerHTML = top.length
+    ? `<h2 class="resume-title" id="resume-title">Continue where you left off</h2>
+       <div class="resume-list">${top
+         .map(
+           ({ c, attr, label }) => `
+         <button class="resume-item" type="button" ${attr}="${escapeHtml(c.slug)}">
+           <span class="resume-text">
+             <span class="resume-course">${escapeHtml(c.topic)}</span>
+             <span class="resume-reason">${escapeHtml(label)}</span>
+           </span>
+           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"></polyline></svg>
+         </button>`
+         )
+         .join("")}</div>`
+    : "";
 }
 
 function renderDashboard() {
@@ -1047,6 +1401,7 @@ function renderDashboard() {
 
   renderPomodoroStats(d.pomodoro);
   renderHabits(d.habits || []);
+  renderResume(courses);
 
   // Courses grid: root courses only (sub-courses nest inside cards)
   if (!courses.length) {
@@ -1164,6 +1519,15 @@ function renderDashboard() {
 
 // ---------- Render: Course Studio ----------
 
+function focusUnitLabel(c) {
+  if (!c.focus_unit) return "Not set";
+  for (const m of c.modules || []) {
+    const u = (m.units || []).find((x) => x.unit_code === c.focus_unit);
+    if (u) return `${u.unit_code} ${u.name}`;
+  }
+  return c.focus_unit;
+}
+
 function renderCourseStudio() {
   const c = state.currentCourse;
   if (!c) return;
@@ -1181,7 +1545,7 @@ function renderCourseStudio() {
   const subCount = (c.children || []).length;
   $("course-meta").textContent = c.is_container
     ? `${subCount} sub-course${subCount === 1 ? "" : "s"} · progress is the average of everything inside`
-    : `Target ${c.target}% · Focus: ${c.focus_unit || "Not set"}${c.goal ? " · " + c.goal : ""}`;
+    : `Target ${c.target}% · Focus: ${focusUnitLabel(c)}${c.goal ? " · " + c.goal : ""}`;
   $("course-tone-select").value = c.tone || "balanced";
   $("btn-diagnostic").classList.toggle("hidden", Boolean(c.is_container) || !(c.needs_outline || (c.modules || []).length));
   const dp = c.diag_progress;
@@ -1257,10 +1621,15 @@ function renderChatMessages() {
     return;
   }
 
+  const extra = state.sysLines.get(c.slug) || [];
   container.innerHTML = msgs
-    .map((m) => {
+    .map((m, i) => {
+      const tail = extra
+        .filter((l) => l.after === i + 1)
+        .map((l) => systemLineHtml(l.text))
+        .join("");
       if (m.role === "user") {
-        return `<div class="msg msg-user">${escapeHtml(m.content).replace(/\n/g, "<br/>")}</div>`;
+        return `<div class="msg msg-user">${escapeHtml(m.content).replace(/\n/g, "<br/>")}</div>${tail}`;
       }
       let metaObj = {};
       try {
@@ -1278,7 +1647,7 @@ function renderChatMessages() {
           <div class="msg-meta"><span>Teacher Aristotle</span><span>${escapeHtml(provLabel)}</span></div>
           <div class="msg-body">${renderMarkdown(m.content)}</div>
           ${scoreBadge}
-        </div>`;
+        </div>${advanceLines(advanceOf(metaObj)).map(systemLineHtml).join("")}${tail}`;
     })
     .join("");
 
@@ -1357,37 +1726,47 @@ function renderSkillMap() {
   el.innerHTML = subHtml + c.modules
     .map((m) => {
       const mScore = m.score === null ? "Not tested" : `${m.score}%`;
+      const splitting = state.splitBusy.has(`${c.slug}:${m.no}`);
       const unitsHtml = m.units.length
         ? m.units
             .map((u) => {
               const isFocus = u.unit_code === c.focus_unit;
               const tags = [];
+              const mastered = unitIsMastered(c, u);
+              if (mastered) tags.push(`<span class="badge badge-success">Mastered</span>`);
               if (isFocus) tags.push(`<span class="badge badge-violet">Current</span>`);
               if (u.open_gaps) tags.push(`<span class="badge badge-danger">${u.open_gaps} gap</span>`);
               if (u.held) tags.push(`<span class="badge badge-warn">${escapeHtml(u.held)}</span>`);
               if (u.due_date) tags.push(`<span class="badge ${u.is_due ? "badge-cyan" : "badge-muted"}">due ${escapeHtml(u.due_date.slice(5))}</span>`);
               return `
-                <button class="unit-row ${isFocus ? "focus" : ""}" type="button" data-focus-unit="${escapeHtml(u.unit_code)}">
+                <button class="unit-row ${isFocus ? "focus" : ""} ${mastered ? "mastered" : ""}" type="button" data-focus-unit="${escapeHtml(u.unit_code)}">
                   <div class="unit-info">
-                    <span class="unit-name">${escapeHtml(u.unit_code)} ${escapeHtml(u.name)}</span>
+                    <span class="unit-name">${mastered ? CHECK_SVG : ""}${escapeHtml(u.unit_code)} ${escapeHtml(u.name)}</span>
                     ${tags.length ? `<div class="unit-tags">${tags.join("")}</div>` : ""}
                   </div>
                   <span class="unit-score">${u.score}%</span>
                 </button>`;
             })
             .join("")
-        : `<button class="btn btn-secondary btn-sm btn-full" type="button" data-split-module="${m.no}">Split Module into Units</button>`;
+        : `${
+            splitting
+              ? `<div class="split-busy" role="status"><span class="ob-spinner" aria-hidden="true"></span><span>Building units for ${escapeHtml(m.name)}…</span></div>`
+              : ""
+          }<button class="btn btn-secondary btn-sm btn-full" type="button" data-split-module="${m.no}"${splitting ? ` disabled aria-busy="true"` : ""}>Split Module into Units</button>`;
+      const modDone = moduleIsDone(c, m);
 
       return `
-        <div class="mod-block">
+        <div class="mod-block ${modDone ? "done" : ""}">
           <div class="mod-head">
             <span class="mod-title">${m.no}. ${escapeHtml(m.name)}</span>
+            ${modDone ? `<span class="badge badge-success">${CHECK_SVG}Complete</span>` : ""}
             <span class="badge badge-muted">${mScore}</span>
           </div>
           ${unitsHtml}
         </div>`;
     })
     .join("");
+  applyMapFlash();
 }
 
 function renderGaps() {
@@ -1566,7 +1945,7 @@ async function completePomodoroSession() {
     });
     renderPomodoroStats(res.pomodoro);
     loadActivity();
-    showToast(`Session complete! +${state.pomoDurationMin} min logged to SQLite`);
+    notify.send("Focus session finished", `Session complete! +${state.pomoDurationMin} min logged to SQLite`, { tag: "pomodoro" });
   } catch (err) {
     showToast(err.message, true);
   }
@@ -1690,11 +2069,18 @@ async function sendChatMessage(text) {
       body: JSON.stringify({ message: trimmed }),
     });
     state.sendingChat = false;
+    const adv = res.applied?.advance || null;
+    if (adv) noteAdvance(slug, adv);
     if (state.currentCourse?.slug === slug) {
       state.currentCourse = res.course;
+      if (adv) ensureAdvanceLine(res.course, adv);
       renderCourseStudio();
     }
     loadDashboard().catch(() => {});
+    if (adv) announceAdvance(slug, res.course?.topic || c.topic, adv);
+    else if (document.hidden) {
+      notify.send(APP_NAME, `${res.course?.topic || c.topic}: your tutor replied`, { tag: `reply-${slug}`, onClick: () => openCourse(slug) });
+    }
     return true;
   } catch (err) {
     state.sendingChat = false;
@@ -1708,6 +2094,141 @@ async function sendChatMessage(text) {
   } finally {
     state.sendingChat = false;
     setChatBusy(false);
+  }
+}
+
+// ---------- Stage switching (advance) ----------
+
+const CHECK_SVG = `<svg class="ico-check" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
+
+function unitIsMastered(c, u) {
+  return state.masteredUnits.has(`${c.slug}:${u.unit_code}`) || (Number(u.score) >= Number(c.target) && Number(c.target) > 0);
+}
+
+function moduleIsDone(c, m) {
+  if (state.doneModules.has(`${c.slug}:${m.no}`)) return true;
+  return (m.units || []).length > 0 && m.units.every((u) => unitIsMastered(c, u));
+}
+
+function advanceOf(meta) {
+  return meta?.applied?.advance || meta?.advance || null;
+}
+
+function advanceLines(adv) {
+  if (!adv) return [];
+  if (adv.course_done) return ["Course complete — every unit reached your target"];
+  const dest = adv.to ? ` — now on ${adv.to}${adv.to_name ? ` · ${adv.to_name}` : ""}` : "";
+  if (adv.module_done) return [`Module ${adv.module_no} complete${dest}`];
+  return [`Unit ${adv.from} mastered${dest}`];
+}
+
+function systemLineHtml(text) {
+  return `<div class="msg-system">${CHECK_SVG}<span>${escapeHtml(text)}</span></div>`;
+}
+
+// Fallback when the saved message meta does not carry the advance yet.
+function ensureAdvanceLine(course, adv) {
+  const msgs = course.messages || [];
+  const last = msgs[msgs.length - 1];
+  let saved = null;
+  try {
+    saved = advanceOf(JSON.parse(last?.meta_json || "{}"));
+  } catch {}
+  if (saved || !last) return;
+  const list = state.sysLines.get(course.slug) || [];
+  for (const text of advanceLines(adv)) list.push({ after: msgs.length, text });
+  state.sysLines.set(course.slug, list);
+}
+
+function addSystemLine(slug, text) {
+  if (state.currentCourse?.slug !== slug) return;
+  const list = state.sysLines.get(slug) || [];
+  list.push({ after: (state.currentCourse.messages || []).length, text });
+  state.sysLines.set(slug, list);
+}
+
+function syncMapDot() {
+  const tab = document.querySelector('.inspector-panel .tab[data-tab="map"]');
+  if (!tab) return;
+  tab.classList.toggle("has-dot", state.mapDot);
+  if (state.mapDot) tab.setAttribute("aria-label", "Skill Map, updated");
+  else tab.removeAttribute("aria-label");
+}
+
+function markMapDot(slug) {
+  if (state.currentCourse?.slug !== slug) return;
+  if ($("tab-map").classList.contains("active")) return;
+  state.mapDot = true;
+  syncMapDot();
+}
+
+// Scrolls inside the skill map panel only (never the page) and plays a one-time highlight.
+function applyMapFlash() {
+  const f = state.mapFlash;
+  const c = state.currentCourse;
+  const panel = $("tab-map");
+  if (!f || !c || f.slug !== c.slug || !panel.classList.contains("active")) return;
+  state.mapFlash = null;
+  const row = [...panel.querySelectorAll("[data-focus-unit]")].find((b) => b.dataset.focusUnit === f.unit);
+  if (!row) return;
+  const pr = panel.getBoundingClientRect();
+  const rr = row.getBoundingClientRect();
+  const top = panel.scrollTop + (rr.top - pr.top) - (pr.height - rr.height) / 2;
+  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  panel.scrollTo({ top: Math.max(0, top), behavior: reduce ? "auto" : "smooth" });
+  row.classList.add("unit-flash");
+  row.addEventListener("animationend", () => row.classList.remove("unit-flash"), { once: true });
+}
+
+// Before the re-render: remember what to mark.
+function noteAdvance(slug, adv) {
+  if (adv.from) state.masteredUnits.add(`${slug}:${adv.from}`);
+  if (adv.module_done && adv.module_no) state.doneModules.add(`${slug}:${adv.module_no}`);
+  if (adv.to) state.mapFlash = { slug, unit: adv.to };
+}
+
+// After the re-render: dot, notification, automatic module split.
+function announceAdvance(slug, topic, adv) {
+  markMapDot(slug);
+  notify.send(topic, advanceLines(adv).join(" "), { tag: `advance-${slug}`, onClick: () => openCourse(slug) });
+  if (adv.split_module && !adv.course_done) {
+    splitModule(slug, Number(adv.split_module), { focus: true, name: adv.split_module_name || "" });
+  }
+}
+
+async function splitModule(slug, moduleNo, { focus = false, name = "" } = {}) {
+  const key = `${slug}:${moduleNo}`;
+  if (!slug || !moduleNo || state.splitBusy.has(key)) return;
+  state.splitBusy.add(key);
+  const isCurrent = () => state.currentCourse?.slug === slug;
+  const modName = name || (state.currentCourse?.modules || []).find((m) => m.no === moduleNo)?.name || `module ${moduleNo}`;
+  if (isCurrent()) renderSkillMap();
+  try {
+    const body = { module_no: moduleNo };
+    if (focus) body.focus = true;
+    const updated = await api(`/api/courses/${encodeURIComponent(slug)}/split`, { method: "POST", body: JSON.stringify(body) });
+    state.splitBusy.delete(key);
+    const first = focus ? updated.focus_unit : "";
+    const unit = (updated.modules || []).flatMap((m) => m.units || []).find((u) => u.unit_code === first);
+    const text = `Module ${moduleNo} is ready — now on ${first}${unit ? ` · ${unit.name}` : ""}`;
+    if (isCurrent()) {
+      state.currentCourse = updated;
+      if (focus) {
+        state.mapFlash = { slug, unit: first };
+        addSystemLine(slug, text);
+      }
+      renderCourseStudio();
+      if (focus) markMapDot(slug);
+    }
+    if (focus) notify.send(updated.topic || modName, text, { tag: `split-${slug}-${moduleNo}`, onClick: () => openCourse(slug) });
+    else showToast(`Module ${moduleNo} split into units`);
+  } catch (err) {
+    state.splitBusy.delete(key);
+    if (isCurrent()) renderSkillMap();
+    showToast(err.message, true);
+  } finally {
+    state.splitBusy.delete(key);
+    loadDashboard().catch(() => {});
   }
 }
 
@@ -2607,6 +3128,7 @@ function closeMobileSidebar() {
 // ---------- Event Listeners ----------
 
 function bindEvents() {
+  bindSidebarMenu();
   // Sidebar & Header Navigation
   $("nav-dashboard").addEventListener("click", () => {
     showView("dashboard");
@@ -2765,6 +3287,18 @@ function bindEvents() {
     if (document.visibilityState === "visible") {
       tickPomodoro();
     }
+    notify.onVisibility();
+  });
+
+  // Notification settings
+  $("notify-toggle")?.addEventListener("click", () => setNotifyEnabled(!notify.enabled()));
+  $("notify-away-select")?.addEventListener("change", (e) => {
+    prefs.set("notify_away_minutes", Number(e.target.value) || 0);
+  });
+  $("btn-notify-test")?.addEventListener("click", () => {
+    if (!notify.system(APP_NAME, "Notifications are working.", { tag: "test" })) {
+      showToast("Could not show a system notification", true);
+    }
   });
 
   // Close Modals
@@ -2858,18 +3392,7 @@ function bindEvents() {
     }
     const splitBtn = e.target.closest("[data-split-module]");
     if (splitBtn && state.currentCourse) {
-      try {
-        const updated = await api(`/api/courses/${encodeURIComponent(state.currentCourse.slug)}/split`, {
-          method: "POST",
-          body: JSON.stringify({ module_no: Number(splitBtn.dataset.splitModule) }),
-        });
-        state.currentCourse = updated;
-        renderCourseStudio();
-        loadDashboard();
-        showToast(`Module ${splitBtn.dataset.splitModule} split into units`);
-      } catch (err) {
-        showToast(err.message, true);
-      }
+      splitModule(state.currentCourse.slug, Number(splitBtn.dataset.splitModule), { focus: false });
     }
   });
 
@@ -2884,6 +3407,11 @@ function bindEvents() {
       document.querySelectorAll(".inspector-panel .tab-content").forEach((panel) => {
         panel.classList.toggle("active", panel.id === `tab-${target}`);
       });
+      if (target === "map") {
+        state.mapDot = false;
+        syncMapDot();
+        applyMapFlash();
+      }
     });
   });
 
@@ -3124,6 +3652,7 @@ async function init() {
       setBionicMode(prefs.get("bionic", false) === true);
       setFocusMode(prefs.get("focus", false) === true);
       applyInspectorPrefs();
+      syncNotifySettings();
       state.collapsedCourses = loadCollapsedCourses();
     });
   initReadingPanel();

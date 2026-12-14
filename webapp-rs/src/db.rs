@@ -136,6 +136,8 @@ struct CourseTree {
     children: HashMap<i64, Vec<i64>>,
     /// course id -> (answered, total, mode) of the in-progress placement check.
     diag: HashMap<i64, (i64, i64, String)>,
+    /// course id -> (role, created_at) of the last chat message.
+    last_msg: HashMap<i64, (String, String)>,
 }
 
 /// Number of answers that are not skipped and have non-blank text.
@@ -217,7 +219,17 @@ impl CourseTree {
                 diag.insert(cid, (count_answered(&av), total as i64, mode));
             }
         }
-        Self { nodes, children, diag }
+        let mut last_msg = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT course_id, role, created_at FROM messages WHERE id IN (SELECT MAX(id) FROM messages GROUP BY course_id)",
+        ) && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        }) {
+            for (cid, role, at) in rows.flatten() {
+                last_msg.insert(cid, (role, at));
+            }
+        }
+        Self { nodes, children, diag, last_msg }
     }
 
     /// Ancestor ids, nearest parent first. Cycle-safe and capped.
@@ -292,7 +304,10 @@ impl CourseTree {
             .diag
             .get(&id)
             .map(|(a, t, m)| json!({ "answered": a, "total": t, "mode": m }));
+        let last = self.last_msg.get(&id);
         vec![
+            ("pending_question".into(), json!(last.is_some_and(|(r, _)| r == "assistant"))),
+            ("last_message_at".into(), json!(last.map(|(_, t)| t.clone()))),
             ("diag_progress".into(), json!(diag_progress)),
             ("parent_slug".into(), json!(parent_slug)),
             ("depth".into(), json!(path.len())),
@@ -324,6 +339,9 @@ pub fn pick_focus_unit(modules: &[ModuleSeed]) -> Option<String> {
         .map(code)
         .or_else(|| modules.iter().position(|m| !m.units.is_empty()).map(code))
 }
+
+/// Error text of `split_module` when the module is not empty.
+pub const MODULE_HAS_UNITS: &str = "This module already has units";
 
 pub struct AristotleDB {
     pub db_path: PathBuf,
@@ -1363,7 +1381,7 @@ impl AristotleDB {
         self.get_course_detail(slug).ok_or_else(|| "Course not found".into())
     }
 
-    pub fn split_module(&self, slug: &str, module_no: i64, unit_names: &[String]) -> Result<Value, String> {
+    pub fn split_module(&self, slug: &str, module_no: i64, unit_names: &[String], focus: bool) -> Result<Value, String> {
         {
             let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
             let (cid, focus_unit): (i64, Option<String>) = conn
@@ -1381,6 +1399,9 @@ impl AristotleDB {
             let existing: i64 = conn
                 .query_row("SELECT COUNT(*) FROM units WHERE module_id = ?1", params![mid], |r| r.get(0))
                 .unwrap_or(0);
+            if existing > 0 {
+                return Err(MODULE_HAS_UNITS.to_string());
+            }
             let base = diag.unwrap_or(10);
             let mut first_code: Option<String> = None;
             for (idx, uname) in unit_names.iter().enumerate() {
@@ -1394,7 +1415,7 @@ impl AristotleDB {
                 )
                 .map_err(|e| e.to_string())?;
             }
-            if focus_unit.is_none() {
+            if focus_unit.is_none() || focus {
                 if let Some(fc) = first_code {
                     let _ = conn.execute(
                         "UPDATE courses SET focus_unit = ?1, updated_at = ?2 WHERE id = ?3",
@@ -1485,7 +1506,7 @@ impl AristotleDB {
         gap_text: Option<&str>,
         gap_id: Option<i64>,
     ) -> Result<Value, String> {
-        let (before, after, notes) = {
+        let (before, after, notes, mastered_before) = {
             let guard = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
             let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
             let conn: &Connection = &tx;
@@ -1653,6 +1674,11 @@ impl AristotleDB {
                 )
                 .unwrap_or(0);
 
+            let course_target: i64 = conn
+                .query_row("SELECT target FROM courses WHERE id = ?1", params![cid], |r| r.get(0))
+                .unwrap_or(80);
+            let mastered_before = before >= course_target && open_list.is_empty();
+
             let lim = unit_cap(apply_ok, offfocus_ok, edge_ok, teach_ok, open_gaps);
             let upper = if delta > 0 { lim.max(before) } else { 100 };
             let after = (before + delta).min(upper).max(0);
@@ -1711,7 +1737,7 @@ impl AristotleDB {
             );
             let _ = conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![now_iso(), cid]);
             tx.commit().map_err(|e| e.to_string())?;
-            (before, after, notes)
+            (before, after, notes, mastered_before)
         };
 
         let course = self.get_course_detail(slug).ok_or_else(|| "Course not found".to_string())?;
@@ -1721,8 +1747,110 @@ impl AristotleDB {
             "after": after,
             "delta": after - before,
             "notes": notes,
+            "mastered_before": mastered_before,
             "course": course,
         }))
+    }
+
+    /// After an answer on `unit_code`: when it is the focus unit and just became mastered
+    /// (`mastered_before` false), moves the focus on. Returns the `advance` object, or `None`
+    /// when nothing advanced.
+    pub fn advance_focus(&self, slug: &str, unit_code: &str, mastered_before: bool) -> Result<Option<Value>, String> {
+        if mastered_before {
+            return Ok(None);
+        }
+        let guard = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
+        let (cid, target, focus): (i64, i64, Option<String>) = tx
+            .query_row("SELECT id, target, focus_unit FROM courses WHERE slug = ?1", params![slug], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|_| format!("Course not found: {slug}"))?;
+        if focus.as_deref() != Some(unit_code) {
+            return Ok(None);
+        }
+        // Walk order: modules by no, units by id; empty modules appear as a single item.
+        struct Item {
+            code: Option<String>,
+            name: String,
+            module_no: i64,
+            score: i64,
+        }
+        let mut items: Vec<Item> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT m.no, m.name, u.unit_code, u.name, u.score FROM modules m
+                     LEFT JOIN units u ON u.module_id = m.id WHERE m.course_id = ?1 ORDER BY m.no ASC, u.id ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![cid], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for (no, mname, code, uname, score) in rows.flatten() {
+                match code {
+                    Some(c) => items.push(Item { code: Some(c), name: uname.unwrap_or_default(), module_no: no, score: score.unwrap_or(0) }),
+                    None => items.push(Item { code: None, name: mname, module_no: no, score: 0 }),
+                }
+            }
+        }
+        let Some(pos) = items.iter().position(|i| i.code.as_deref() == Some(unit_code)) else {
+            return Ok(None);
+        };
+        let open_gaps: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM gaps WHERE course_id = ?1 AND unit_code = ?2 AND status = 'open'",
+                params![cid, unit_code],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if items[pos].score < target || open_gaps > 0 {
+            return Ok(None);
+        }
+        let from = &items[pos];
+        let module_done = items.iter().filter(|i| i.module_no == from.module_no && i.code.is_some()).all(|i| i.score >= target);
+        let pending = |i: &Item| i.code.is_none() || i.score < target;
+        let next = items[pos + 1..].iter().chain(items[..pos].iter()).find(|i| pending(i));
+        let (mut to, mut to_name, mut split_no, mut split_name, mut course_done) = (None, None, None, None, false);
+        match next {
+            Some(i) if i.code.is_none() => {
+                split_no = Some(i.module_no);
+                split_name = Some(i.name.clone());
+            }
+            Some(i) => {
+                to = i.code.clone();
+                to_name = Some(i.name.clone());
+            }
+            None => course_done = true,
+        }
+        if let Some(code) = &to {
+            tx.execute(
+                "UPDATE courses SET focus_unit = ?1, updated_at = ?2 WHERE id = ?3",
+                params![code, now_iso(), cid],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let out = json!({
+            "from": unit_code,
+            "from_name": from.name,
+            "to": to,
+            "to_name": to_name,
+            "module_done": module_done,
+            "module_no": from.module_no,
+            "course_done": course_done,
+            "split_module": split_no,
+            "split_module_name": split_name,
+        });
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(Some(out))
     }
 
     // ---------- Chat Messages ----------
@@ -2668,5 +2796,146 @@ mod tests {
         assert_eq!(cont["needs_outline"], false);
         let listed = db.list_courses();
         assert!(listed.iter().all(|c| c["needs_outline"].is_boolean()));
+    }
+
+    // ---------- auto-advance / split / pending ----------
+
+    fn adv_course(db: &AristotleDB, mods: &[(&str, &[i64])]) -> String {
+        let seeds: Vec<ModuleSeed> = mods
+            .iter()
+            .map(|(n, us)| ModuleSeed {
+                name: (*n).into(),
+                diag: Some(10),
+                units: us.iter().enumerate().map(|(i, sc)| UnitSeed { name: format!("{n}-u{i}"), score: Some(*sc) }).collect(),
+            })
+            .collect();
+        let c = db.create_course("Adv", "", 80, "balanced", 45, None, &seeds).unwrap();
+        c["slug"].as_str().unwrap().to_string()
+    }
+
+    /// Answers `fast`/`review` (+20, lifts the caps) then advances like the handlers do.
+    fn answer_adv(db: &AristotleDB, slug: &str, code: &str) -> Option<Value> {
+        let r = db.record_answer(slug, code, "fast", "review", "", None, None).unwrap();
+        db.advance_focus(slug, code, r["mastered_before"].as_bool().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn advance_within_module() {
+        let db = temp_db();
+        let slug = adv_course(&db, &[("A", &[70, 10, 10])]);
+        assert_eq!(db.get_course_detail(&slug).unwrap()["focus_unit"], "1.1");
+        let a = answer_adv(&db, &slug, "1.1").unwrap();
+        assert_eq!(a["from"], "1.1");
+        assert_eq!(a["to"], "1.2");
+        assert_eq!(a["to_name"], "A-u1");
+        assert_eq!(a["module_done"], false);
+        assert_eq!(a["module_no"], 1);
+        assert_eq!(a["course_done"], false);
+        assert!(a["split_module"].is_null() && a["split_module_name"].is_null());
+        assert_eq!(db.get_course_detail(&slug).unwrap()["focus_unit"], "1.2");
+    }
+
+    #[test]
+    fn advance_across_modules() {
+        let db = temp_db();
+        let slug = adv_course(&db, &[("A", &[70]), ("B", &[10, 10])]);
+        let a = answer_adv(&db, &slug, "1.1").unwrap();
+        assert_eq!(a["to"], "2.1");
+        assert_eq!(a["module_done"], true);
+        assert_eq!(a["module_no"], 1);
+    }
+
+    #[test]
+    fn advance_wraps_to_earlier_unit() {
+        let db = temp_db();
+        let slug = adv_course(&db, &[("A", &[10, 90]), ("B", &[70])]);
+        db.set_focus(&slug, "2.1").unwrap();
+        let a = answer_adv(&db, &slug, "2.1").unwrap();
+        assert_eq!(a["to"], "1.1");
+        assert_eq!(a["module_done"], true);
+        assert_eq!(db.get_course_detail(&slug).unwrap()["focus_unit"], "1.1");
+    }
+
+    #[test]
+    fn advance_reports_empty_module() {
+        let db = temp_db();
+        let slug = adv_course(&db, &[("A", &[70]), ("B", &[]), ("C", &[10])]);
+        let a = answer_adv(&db, &slug, "1.1").unwrap();
+        assert!(a["to"].is_null() && a["to_name"].is_null());
+        assert_eq!(a["split_module"], 2);
+        assert_eq!(a["split_module_name"], "B");
+        assert_eq!(a["course_done"], false);
+        assert_eq!(db.get_course_detail(&slug).unwrap()["focus_unit"], "1.1");
+    }
+
+    #[test]
+    fn advance_course_done() {
+        let db = temp_db();
+        let slug = adv_course(&db, &[("A", &[90]), ("B", &[70])]);
+        db.set_focus(&slug, "2.1").unwrap();
+        let a = answer_adv(&db, &slug, "2.1").unwrap();
+        assert_eq!(a["course_done"], true);
+        assert!(a["to"].is_null());
+        assert!(a["split_module"].is_null());
+        assert_eq!(a["module_done"], true);
+        assert_eq!(db.get_course_detail(&slug).unwrap()["focus_unit"], "2.1");
+    }
+
+    #[test]
+    fn no_advance_when_not_focus_or_already_mastered_or_gap_open() {
+        let db = temp_db();
+        let slug = adv_course(&db, &[("A", &[10, 70, 90])]);
+        // answered unit 1.2 is not the focus (1.1)
+        assert!(answer_adv(&db, &slug, "1.2").is_none());
+        assert_eq!(db.get_course_detail(&slug).unwrap()["focus_unit"], "1.1");
+        // focus unit already mastered before the answer
+        db.set_focus(&slug, "1.3").unwrap();
+        assert!(answer_adv(&db, &slug, "1.3").is_none());
+        // open gap blocks mastery: wrong opens a gap, then a good answer reaching target keeps it open (1 of 2)
+        let slug2 = adv_course(&db, &[("A", &[70, 10])]);
+        db.record_answer(&slug2, "1.1", "partial:1/2", "check", "x", Some("gap"), None).unwrap();
+        db.conn.lock().unwrap().execute("UPDATE units SET score = 78 WHERE unit_code = '1.1' AND course_id = (SELECT id FROM courses WHERE slug = ?1)", params![slug2]).unwrap();
+        let r = db.record_answer(&slug2, "1.1", "fast", "review", "", None, None).unwrap();
+        assert_eq!(r["after"], 79, "open gap caps the score below target");
+        db.conn.lock().unwrap().execute("UPDATE units SET score = 90 WHERE unit_code = '1.1'", []).unwrap();
+        assert!(db.advance_focus(&slug2, "1.1", r["mastered_before"].as_bool().unwrap()).unwrap().is_none());
+        assert_eq!(db.get_course_detail(&slug2).unwrap()["focus_unit"], "1.1");
+    }
+
+    #[test]
+    fn pending_question_and_last_message_at() {
+        let db = temp_db();
+        let slug = adv_course(&db, &[("A", &[10])]);
+        let d = db.get_course_detail(&slug).unwrap();
+        assert_eq!(d["pending_question"], false);
+        assert!(d["last_message_at"].is_null());
+        db.add_message(&slug, "user", "hi", "", "", &json!({})).unwrap();
+        let m = db.add_message(&slug, "assistant", "q?", "", "", &json!({})).unwrap();
+        let d = db.get_course_detail(&slug).unwrap();
+        assert_eq!(d["pending_question"], true);
+        assert_eq!(d["last_message_at"], m["created_at"]);
+        let l = db.list_courses();
+        assert_eq!(l[0]["pending_question"], true);
+        assert_eq!(l[0]["last_message_at"], m["created_at"]);
+        db.add_message(&slug, "user", "a", "", "", &json!({})).unwrap();
+        assert_eq!(db.list_courses()[0]["pending_question"], false);
+    }
+
+    #[test]
+    fn split_module_focus_and_conflict() {
+        let db = temp_db();
+        let slug = adv_course(&db, &[("A", &[10]), ("B", &[])]);
+        let names = vec!["x".to_string(), "y".to_string(), "z".to_string()];
+        // focus=false keeps the existing focus
+        let c = db.split_module(&slug, 2, &names, false).unwrap();
+        assert_eq!(c["focus_unit"], "1.1");
+        assert_eq!(c["modules"][1]["units"].as_array().unwrap().len(), 3);
+        // module with units is refused and unchanged
+        assert_eq!(db.split_module(&slug, 2, &names, true), Err(MODULE_HAS_UNITS.to_string()));
+        assert_eq!(db.get_course_detail(&slug).unwrap()["modules"][1]["units"].as_array().unwrap().len(), 3);
+        // focus=true overrides an existing focus
+        let slug2 = adv_course(&db, &[("A", &[10]), ("B", &[])]);
+        let c = db.split_module(&slug2, 2, &names, true).unwrap();
+        assert_eq!(c["focus_unit"], "2.1");
     }
 }

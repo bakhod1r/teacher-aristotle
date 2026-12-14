@@ -4,10 +4,10 @@ mod db;
 use crate::ai::{
     ChatTurn, DiagAnswer, OutlineOpts, build_tutor_system_prompt, call_llm, generate_diagnostic_questions, generate_topic_questions,
     grade_and_design, grade_diagnostic, norm_stage, plan_evidence, plan_to_seeds, select_weak, stage_label, topic_exists,
-    generate_course_outline, generate_goal_roadmap,
+    generate_course_outline, generate_goal_roadmap, generate_unit_names,
     get_providers_status, is_valid_provider, parse_aristotle_update, refresh_gemini_models,
 };
-use crate::db::{AristotleDB, DraftError, ModuleSeed, OutlineError, today_iso};
+use crate::db::{AristotleDB, DraftError, MODULE_HAS_UNITS, ModuleSeed, OutlineError, today_iso};
 use axum::{
     Json, Router,
     extract::{Path as AxumPath, Query, Request, State},
@@ -365,24 +365,36 @@ async fn api_split_module(
         })
         .unwrap_or_default();
 
-    if units.is_empty() {
-        let Some(course) = st.db.get_course_detail(&slug) else {
-            return err_resp(StatusCode::NOT_FOUND, "Course not found");
-        };
-        let mname = course["modules"]
-            .as_array()
-            .and_then(|arr| arr.iter().find(|m| m["no"].as_i64() == Some(module_no)))
-            .and_then(|m| m["name"].as_str())
-            .unwrap_or("Module");
-        units = vec![
-            format!("{mname}: Core Concept"),
-            format!("{mname}: Practical Application"),
-            format!("{mname}: Edge Cases & Trade-offs"),
-        ];
+    let focus = body.get("focus").and_then(Value::as_bool).unwrap_or(false);
+
+    let Some(course) = st.db.get_course_detail(&slug) else {
+        return err_resp(StatusCode::NOT_FOUND, "Course not found");
+    };
+    let mods = course_modules(&course);
+    let Some(mname) = mods.iter().find(|(no, _)| *no == module_no).map(|(_, n)| n.clone()) else {
+        return err_resp(StatusCode::BAD_REQUEST, format!("Module {module_no} not found"));
+    };
+    let has_units = course["modules"]
+        .as_array()
+        .and_then(|a| a.iter().find(|m| m["no"].as_i64() == Some(module_no)))
+        .and_then(|m| m["units"].as_array())
+        .is_some_and(|u| !u.is_empty());
+    if has_units {
+        return err_resp(StatusCode::CONFLICT, MODULE_HAS_UNITS);
     }
 
-    match st.db.split_module(&slug, module_no, &units) {
+    if units.is_empty() {
+        let path: Vec<String> = course["path"]
+            .as_array()
+            .map(|p| p.iter().filter_map(|n| n["topic"].as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let others: Vec<String> = mods.iter().filter(|(no, _)| *no != module_no).map(|(_, n)| n.clone()).collect();
+        units = generate_unit_names(&st.http, &st.db, course["topic"].as_str().unwrap_or(""), &path, &mname, &others).await;
+    }
+
+    match st.db.split_module(&slug, module_no, &units, focus) {
         Ok(c) => Json(c).into_response(),
+        Err(e) if e == MODULE_HAS_UNITS => err_resp(StatusCode::CONFLICT, e),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -403,7 +415,19 @@ async fn api_score(
         .db
         .record_answer(&slug, unit_code, result, kind, note, gap_text, gap_id)
     {
-        Ok(res) => Json(res).into_response(),
+        Ok(mut res) => {
+            let mastered_before = res["mastered_before"].as_bool().unwrap_or(true);
+            if let Some(o) = res.as_object_mut() {
+                o.remove("mastered_before");
+            }
+            if let Ok(Some(adv)) = st.db.advance_focus(&slug, unit_code, mastered_before) {
+                res["advance"] = adv;
+                if let Some(c) = st.db.get_course_detail(&slug) {
+                    res["course"] = c;
+                }
+            }
+            Json(res).into_response()
+        }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -492,6 +516,10 @@ async fn api_chat(
                     "delta": sr["delta"],
                     "notes": sr["notes"],
                 });
+                let mastered_before = sr["mastered_before"].as_bool().unwrap_or(true);
+                if let Ok(Some(adv)) = st.db.advance_focus(&slug, uc, mastered_before) {
+                    applied["advance"] = adv;
+                }
             }
         }
         if let Some(terms) = upd.get("terms").and_then(|v| v.as_array()) {
