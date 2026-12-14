@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.1 - 2026-12-14
+
+Added:
+- Git sync also writes pages meant for reading: `README.md` lists every course with progress,
+  target, open gaps and last message, and `courses/<course>.md` holds the skill map, gaps,
+  terms and the chat threads of that course. Restore still reads only the `.json` files.
+
 ## 0.6.0 - 2026-12-14
 
 Web studio (`webapp-rs/`), a local Rust app with an embedded UI and SQLite storage.

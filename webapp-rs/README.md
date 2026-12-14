@@ -118,7 +118,7 @@ Settings -> Data -> Export JSON downloads `teacher-aristotle-export-YYYY-MM-DD.j
 
 ### Git sync
 
-Settings -> Data -> Git sync pushes a readable copy of the data to a Git repository of your own. The working clone is `sync-repo/` next to the database. Each course is one file under `courses/`, with `goals.json`, `habits.json`, `pomodoro.json`, `prefs.json` and `meta.json` beside them. API keys and other settings are never written.
+Settings -> Data -> Git sync pushes a readable copy of the data to a Git repository of your own. The working clone is `sync-repo/` next to the database. Each course is one `.json` file under `courses/` (the copy that Restore reads) and one `.md` page beside it for reading in the browser: skill map, gaps, terms and chat threads. The repository `README.md` lists all courses with progress, open gaps and last message. Next to them are `goals.json`, `habits.json`, `pomodoro.json`, `prefs.json` and `meta.json`. API keys and other settings are never written.
 
 - The app runs `git` itself, so `git` must be installed and able to push without a prompt (a credential helper such as `gh auth setup-git`, or an SSH key).
 - With "Sync automatically every hour" on, a run happens one minute after start and then hourly. A run with no changes makes no commit. `--no-backup` turns the automatic runs off.

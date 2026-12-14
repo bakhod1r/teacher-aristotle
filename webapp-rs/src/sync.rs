@@ -147,6 +147,7 @@ fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
 /// The whole export as `(relative path, content)`, without `meta.json`.
 pub fn build_files(conn: &Connection) -> Vec<(String, String)> {
     let mut files = Vec::new();
+    let mut index = Vec::new();
     let courses = backup::rows_json(
         conn,
         "SELECT c.*, p.slug AS parent_slug FROM courses c LEFT JOIN courses p ON p.id = c.parent_id ORDER BY c.id",
@@ -162,7 +163,10 @@ pub fn build_files(conn: &Connection) -> Vec<(String, String)> {
             let rows = backup::rows_json(conn, &format!("SELECT * FROM {t} WHERE course_id = ?1 ORDER BY {order}"), &[&id]);
             doc.insert(t.into(), Value::Array(rows));
         }
-        files.push((format!("courses/{stem}.json"), pretty(&Value::Object(doc))));
+        let doc = Value::Object(doc);
+        index.push(index_row(&doc, &stem));
+        files.push((format!("courses/{stem}.md"), course_markdown(&doc)));
+        files.push((format!("courses/{stem}.json"), pretty(&doc)));
     }
     let rows = |sql: &str| Value::Array(backup::rows_json(conn, sql, &[]));
     files.push(("goals.json".into(), pretty(&json!({ "goals": rows("SELECT * FROM goals ORDER BY id") }))));
@@ -183,11 +187,157 @@ pub fn build_files(conn: &Connection) -> Vec<(String, String)> {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({}));
     files.push(("prefs.json".into(), pretty(&json!({ "ui_prefs": prefs }))));
-    files.push((
-        "README.md".into(),
-        "# Teacher Aristotle data\n\nThis repository is written by the Teacher Aristotle web studio. It holds a readable JSON copy of courses, progress, chat history, habits and focus sessions. API keys are never included.\n\nDo not edit it by hand: the app overwrites these files on every sync. To load this copy into the app use Settings -> Data -> Restore from Git.\n".into(),
-    ));
+    files.push(("README.md".into(), readme_markdown(&index)));
     files
+}
+
+// ---------- Readable Markdown ----------
+
+/// One-line text that is safe inside a Markdown table cell or heading.
+fn md_line(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.replace('\\', "\\\\").replace('|', "\\|").replace('<', "&lt;")
+}
+
+/// `2026-12-14T10:20:30` -> `2026-12-14 10:20`.
+fn short_time(iso: &str) -> String {
+    iso.chars().take(16).map(|c| if c == 'T' { ' ' } else { c }).collect()
+}
+
+fn course_percent(doc: &Value) -> i64 {
+    let units = arr(doc, "units");
+    if units.is_empty() {
+        return 0;
+    }
+    let sum: i64 = units.iter().map(|u| u["score"].as_i64().unwrap_or(0)).sum();
+    (sum as f64 / units.len() as f64).round() as i64
+}
+
+fn open_gaps(doc: &Value) -> usize {
+    arr(doc, "gaps").iter().filter(|g| g["status"].as_str() == Some("open")).count()
+}
+
+fn index_row(doc: &Value, stem: &str) -> String {
+    let c = &doc["course"];
+    let last = arr(doc, "messages").last().and_then(|m| m["created_at"].as_str()).map(short_time).unwrap_or_else(|| "-".into());
+    format!(
+        "| [{}](courses/{stem}.md) | {}% | {}% | {} | {} | {} |\n",
+        md_line(c["topic"].as_str().unwrap_or("")),
+        course_percent(doc),
+        c["target"].as_i64().unwrap_or(0),
+        arr(doc, "units").len(),
+        open_gaps(doc),
+        last,
+    )
+}
+
+fn readme_markdown(index: &[String]) -> String {
+    let mut s = String::from(
+        "# Teacher Aristotle data\n\nThis repository is written by the Teacher Aristotle web studio. It holds a copy of courses, progress, chat history, habits and focus sessions. API keys are never included.\n\nDo not edit it by hand: the app overwrites these files on every sync. To load this copy into the app use Settings -> Data -> Restore from Git. Restore reads the `.json` files; the `.md` files are for reading only.\n\n## Courses\n\n",
+    );
+    if index.is_empty() {
+        s.push_str("No courses yet.\n");
+    } else {
+        s.push_str("| Course | Progress | Target | Units | Open gaps | Last message |\n| --- | --- | --- | --- | --- | --- |\n");
+        for row in index {
+            s.push_str(row);
+        }
+    }
+    s
+}
+
+/// A readable page for one course: skill map, gaps, terms and the chat threads.
+fn course_markdown(doc: &Value) -> String {
+    let c = &doc["course"];
+    let mut s = format!("# {}\n\n", md_line(c["topic"].as_str().unwrap_or("")));
+    let goal = c["goal"].as_str().unwrap_or("").trim();
+    if !goal.is_empty() {
+        s.push_str(&format!("Goal: {}\n\n", md_line(goal)));
+    }
+    s.push_str(&format!(
+        "Progress {}% of target {}%. Open gaps: {}. Status: {}.\n",
+        course_percent(doc),
+        c["target"].as_i64().unwrap_or(0),
+        open_gaps(doc),
+        md_line(c["status"].as_str().unwrap_or("")),
+    ));
+    let focus = c["focus_unit"].as_str().unwrap_or("");
+    if !focus.is_empty() {
+        s.push_str(&format!("Current unit: {}.\n", md_line(focus)));
+    }
+
+    s.push_str("\n## Skill map\n");
+    let units = arr(doc, "units");
+    for m in arr(doc, "modules") {
+        s.push_str(&format!("\n### {}. {}\n\n", m["no"].as_i64().unwrap_or(0), md_line(m["name"].as_str().unwrap_or(""))));
+        s.push_str("| Unit | Name | Score | Wrong | Next review |\n| --- | --- | --- | --- | --- |\n");
+        for u in units.iter().filter(|u| u["module_id"] == m["id"]) {
+            s.push_str(&format!(
+                "| {} | {} | {}% | {} | {} |\n",
+                md_line(u["unit_code"].as_str().unwrap_or("")),
+                md_line(u["name"].as_str().unwrap_or("")),
+                u["score"].as_i64().unwrap_or(0),
+                u["wrong_count"].as_i64().unwrap_or(0),
+                u["due_date"].as_str().map(md_line).unwrap_or_else(|| "-".into()),
+            ));
+        }
+    }
+
+    let gaps = arr(doc, "gaps");
+    if !gaps.is_empty() {
+        s.push_str("\n## Gaps\n\n| Unit | Gap | Status | Opened |\n| --- | --- | --- | --- |\n");
+        for g in gaps {
+            s.push_str(&format!(
+                "| {} | {} | {} | {} |\n",
+                md_line(g["unit_code"].as_str().unwrap_or("")),
+                md_line(g["text"].as_str().unwrap_or("")),
+                md_line(g["status"].as_str().unwrap_or("")),
+                short_time(g["opened_at"].as_str().unwrap_or("")),
+            ));
+        }
+    }
+
+    let terms = arr(doc, "terms");
+    if !terms.is_empty() {
+        s.push_str("\n## Terms\n\n");
+        for t in terms {
+            s.push_str(&format!("- **{}**: {}\n", md_line(t["term"].as_str().unwrap_or("")), md_line(t["meaning"].as_str().unwrap_or(""))));
+        }
+    }
+
+    let messages = arr(doc, "messages");
+    if !messages.is_empty() {
+        s.push_str("\n## Chat\n");
+        // Threads in skill map order, then messages whose unit is gone or was never set.
+        let mut threads: Vec<(String, Option<&Value>)> = units
+            .iter()
+            .map(|u| (format!("{} {}", md_line(u["unit_code"].as_str().unwrap_or("")), md_line(u["name"].as_str().unwrap_or(""))), Some(&u["id"])))
+            .collect();
+        threads.push(("General".into(), None));
+        let known: Vec<&Value> = units.iter().map(|u| &u["id"]).collect();
+        for (title, unit_id) in threads {
+            let in_thread: Vec<&Value> = messages
+                .iter()
+                .filter(|m| match unit_id {
+                    Some(id) => &m["unit_id"] == id,
+                    None => !known.contains(&&m["unit_id"]),
+                })
+                .collect();
+            if in_thread.is_empty() {
+                continue;
+            }
+            s.push_str(&format!("\n### {title}\n"));
+            for m in in_thread {
+                let who = if m["role"].as_str() == Some("user") { "You" } else { "Tutor" };
+                s.push_str(&format!(
+                    "\n**{who}** ({})\n\n{}\n",
+                    short_time(m["created_at"].as_str().unwrap_or("")),
+                    m["content"].as_str().unwrap_or("").trim(),
+                ));
+            }
+        }
+    }
+    s
 }
 
 /// Writes the export into `dir` and removes course files that no longer exist.
@@ -200,14 +350,14 @@ pub fn write_export(db: &AristotleDB, dir: &Path) -> Result<usize, String> {
     for (rel, content) in &files {
         if let Some(name) = rel.strip_prefix("courses/") {
             keep.insert(name.to_string());
-            n += 1;
+            n += usize::from(name.ends_with(".json"));
         }
         write_if_changed(&dir.join(rel), content)?;
     }
     if let Ok(rd) = fs::read_dir(&courses_dir) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if name.ends_with(".json") && !keep.contains(&name) {
+            if (name.ends_with(".json") || name.ends_with(".md")) && !keep.contains(&name) {
                 let _ = fs::remove_file(e.path());
             }
         }
@@ -513,6 +663,7 @@ mod tests {
         assert_eq!(file_stem("course-12", 5), "course-5");
         assert_eq!(file_stem(&"x".repeat(81), 12), "course-12");
         assert_eq!(file_stem("a/b", 7), "course-7");
+        assert_eq!(md_line("a | b\nc <x>"), "a \\| b c &lt;x>");
     }
 
     #[test]
@@ -540,11 +691,21 @@ mod tests {
         let changed: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
         // meta.json is absent when both syncs fall in the same second (its content is then identical).
         assert!(changed.contains(&"courses/sync-alpha.json".to_string()));
-        assert!(changed.iter().all(|f| f == "courses/sync-alpha.json" || f == "meta.json"), "{changed:?}");
+        assert!(changed.contains(&"courses/sync-alpha.md".to_string()));
+        let allowed = ["courses/sync-alpha.json", "courses/sync-alpha.md", "README.md", "meta.json"];
+        assert!(changed.iter().all(|f| allowed.contains(&f.as_str())), "{changed:?}");
+
+        let page = fs::read_to_string(repo.join("courses/sync-alpha.md")).unwrap();
+        assert!(page.starts_with("# Sync Alpha\n"), "{page}");
+        assert!(page.contains("| 1.1 | One |") && page.contains("| 1.1 | a gap | open |"), "{page}");
+        assert!(page.contains("- **term**: meaning") && page.contains("**You** (") && page.contains("\nhello\n"), "{page}");
+        let readme = fs::read_to_string(repo.join("README.md")).unwrap();
+        assert!(readme.contains("| [Sync Alpha](courses/sync-alpha.md) |") && readme.contains("courses/sync-beta.md"), "{readme}");
 
         db.delete_course("sync-beta").unwrap();
         run(db, &repo, &remote).await.unwrap();
-        assert!(!repo.join("courses/sync-beta.json").exists());
+        assert!(!repo.join("courses/sync-beta.json").exists() && !repo.join("courses/sync-beta.md").exists());
+        assert!(!fs::read_to_string(repo.join("README.md")).unwrap().contains("sync-beta"));
 
         let hist = std::process::Command::new("git").args(["--git-dir", &remote, "log", "-p", "main"]).output().unwrap();
         let hist = String::from_utf8_lossy(&hist.stdout);
