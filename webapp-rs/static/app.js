@@ -173,6 +173,7 @@ const state = {
   pomoBaseTitle: "",
   obStep: 1,
   obBusy: false,
+  outlineBusy: new Set(), // course slugs whose outline is being generated right now
 };
 
 // ---------- Utilities ----------
@@ -230,30 +231,67 @@ function applyBionicToHtml(html) {
 }
 
 function renderMarkdown(raw) {
-  const escaped = escapeHtml(raw || "");
-  // Code blocks
-  let html = escaped.replace(/```([\s\S]*?)```/g, (_, code) => {
+  // Escape first: the model never gets to emit raw HTML. Private-use chars are reserved for placeholders.
+  const src = escapeHtml(String(raw || "").replace(/[]/g, ""));
+  const blocks = [];
+  // Fenced code goes to placeholders so list/heading/inline rules never touch it.
+  const text = src.replace(/```([\s\S]*?)```/g, (_, code) => {
     const cleaned = code.replace(/^[a-zA-Z0-9_-]+\n/, "");
-    return `<pre><code>${cleaned}</code></pre>`;
+    if (!cleaned.trim()) return "\n";
+    blocks.push(`<pre><code>${cleaned}</code></pre>`);
+    return `\n${blocks.length - 1}\n`;
   });
-  // Inline code
-  html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  // Bold
-  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  // Headings
-  html = html.replace(/^### (.+)$/gm, "<h3>$1</h3>");
-  html = html.replace(/^## (.+)$/gm, "<h2>$1</h2>");
-  html = html.replace(/^# (.+)$/gm, "<h2>$1</h2>");
-  // Paragraphs & line breaks
-  const parts = html.split(/\n{2,}/).map((block) => {
-    const trimmed = block.trim();
-    if (!trimmed) return "";
-    if (trimmed.startsWith("<h2>") || trimmed.startsWith("<h3>") || trimmed.startsWith("<pre>")) {
-      return trimmed;
+  const inline = (s) =>
+    s.replace(/`([^`\n]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+
+  const out = [];
+  let para = [];
+  let list = null; // { tag, start, items }
+  const flushPara = () => {
+    if (para.length) out.push(`<p>${para.join("<br/>")}</p>`);
+    para = [];
+  };
+  const flushList = () => {
+    if (list) {
+      const attr = list.tag === "ol" && list.start !== 1 ? ` start="${list.start}"` : "";
+      out.push(`<${list.tag}${attr}>${list.items.map((i) => `<li>${i}</li>`).join("")}</${list.tag}>`);
     }
-    return `<p>${trimmed.replace(/\n/g, "<br/>")}</p>`;
-  });
-  return applyBionicToHtml(parts.join(""));
+    list = null;
+  };
+  const addItem = (tag, start, content) => {
+    flushPara();
+    if (list && list.tag !== tag) flushList();
+    if (!list) list = { tag, start, items: [] };
+    list.items.push(inline(content));
+  };
+
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    let m;
+    if (!trimmed) {
+      flushPara();
+      flushList();
+    } else if ((m = /^(\d+)$/.exec(trimmed))) {
+      flushPara();
+      flushList();
+      out.push(m[0]);
+    } else if ((m = /^(#{1,3}) (.+)$/.exec(trimmed))) {
+      flushPara();
+      flushList();
+      out.push(`<${m[1].length === 3 ? "h3" : "h2"}>${inline(m[2])}</${m[1].length === 3 ? "h3" : "h2"}>`);
+    } else if ((m = /^[-*] +(.+)$/.exec(trimmed))) {
+      addItem("ul", 1, m[1]);
+    } else if ((m = /^(\d{1,9})[.)] +(.+)$/.exec(trimmed))) {
+      addItem("ol", Number(m[1]), m[2]);
+    } else {
+      flushList();
+      para.push(inline(trimmed));
+    }
+  }
+  flushPara();
+  flushList();
+  const html = out.join("").replace(/(\d+)/g, (_, i) => blocks[Number(i)] || "");
+  return applyBionicToHtml(html);
 }
 
 let toastTimer = null;
@@ -273,7 +311,9 @@ async function api(path, options = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    const err = new Error(data.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
@@ -977,10 +1017,10 @@ function renderSidebarCourses() {
           <button class="sidebar-course-item ${c.slug === activeSlug ? "active" : ""}" type="button" data-open-course="${escapeHtml(c.slug)}" title="${name}">
             <div class="sidebar-course-top">
               <span class="sidebar-course-name">${name}</span>
-              <span class="sidebar-course-pct">${pct}%</span>
+              ${c.needs_outline ? `<span class="sidebar-course-noout">No outline</span>` : `<span class="sidebar-course-pct">${pct}%</span>`}
             </div>
             <div class="sidebar-course-bar" aria-hidden="true">
-              <span style="width:${pct}%"></span>
+              <span style="width:${c.needs_outline ? 0 : pct}%"></span>
             </div>
           </button>
           <button class="sb-add" type="button" data-add-child="${escapeHtml(c.slug)}" title="Add sub-course under ${name}" aria-label="Add sub-course under ${name}">
@@ -1063,6 +1103,7 @@ function renderDashboard() {
     const isContainer = Boolean(c.is_container);
     const hasKids = kids.length > 0;
     const bigPct = hasKids ? rollupOf(c) : c.overall;
+    const noOutline = Boolean(c.needs_outline) && !isContainer;
     const flat = [];
     walkSubtree(tree, c, (n, depth) => flat.push({ n, depth }));
     const MAX_SUB = 8;
@@ -1086,7 +1127,12 @@ function renderDashboard() {
          </div>`
       : "";
 
-    const modsHtml = isContainer
+    const noOutlineHtml = `
+          <div class="course-noutline">
+            <p>No outline yet. A short level check builds it for your level.</p>
+            <button class="btn btn-secondary btn-sm" type="button" data-check-level="${escapeHtml(c.slug)}">Check my level</button>
+          </div>`;
+    const modsHtml = isContainer || noOutline
       ? ""
       : (c.modules || [])
           .slice(0, 4)
@@ -1108,13 +1154,14 @@ function renderDashboard() {
           <div>
             <div class="course-badges">
               ${hasKids ? `<span class="badge badge-violet">${flat.length} sub-course${flat.length === 1 ? "" : "s"}</span>` : ""}
+              ${noOutline ? `<span class="badge badge-muted">No outline</span>` : ""}
               ${c.due_count ? `<span class="badge badge-cyan">${c.due_count} due</span>` : ""}
               ${c.open_gap_count ? `<span class="badge badge-danger">${c.open_gap_count} gap${c.open_gap_count > 1 ? "s" : ""}</span>` : ""}
             </div>
             <h3 class="course-card-title">${escapeHtml(c.topic)}</h3>
             ${c.goal ? `<p class="course-card-goal">${escapeHtml(c.goal)}</p>` : ""}
           </div>
-          <div class="course-big-pct">${bigPct}%</div>
+          <div class="course-big-pct">${noOutline ? "&ndash;" : `${bigPct}%`}</div>
         </div>
 
         <div class="progress-wrap">
@@ -1132,11 +1179,12 @@ function renderDashboard() {
           }
         </div>
 
+        ${noOutline ? noOutlineHtml : ""}
         ${modsHtml ? `<div class="module-mini-list">${modsHtml}</div>` : ""}
         ${subHtml}
 
         <div class="course-card-footer">
-          <span class="section-hint">${isContainer ? "Groups sub-courses" : `${c.total_units} unit${c.total_units === 1 ? "" : "s"} &middot; ${(c.terms || []).length} terms`}</span>
+          <span class="section-hint">${isContainer ? "Groups sub-courses" : noOutline ? "No units yet" : `${c.total_units} unit${c.total_units === 1 ? "" : "s"} &middot; ${(c.terms || []).length} terms`}</span>
           <span class="badge badge-violet">Continue &rarr;</span>
         </div>
       </article>`;
@@ -1153,10 +1201,11 @@ function renderCourseStudio() {
 
   $("course-title").textContent = c.topic;
   const headPct = (c.children || []).length ? rollupOf(c) : c.overall;
-  $("course-pct-badge").textContent = `${headPct}%`;
+  const pctLabel = c.needs_outline ? "No outline" : `${headPct}%`;
+  $("course-pct-badge").textContent = pctLabel;
   renderBreadcrumb(c);
   $("header-context-title").textContent = c.topic;
-  $("header-context-badge").textContent = `${headPct}%`;
+  $("header-context-badge").textContent = pctLabel;
   $("header-context-badge").classList.remove("hidden");
   $("course-level-badge").textContent = `L${c.level} ${c.level_label}`;
   $("course-level-badge").classList.toggle("hidden", Boolean(c.is_container));
@@ -1165,9 +1214,11 @@ function renderCourseStudio() {
     ? `${subCount} sub-course${subCount === 1 ? "" : "s"} · progress is the average of everything inside`
     : `Target ${c.target}% · Focus: ${c.focus_unit || "Not set"}${c.goal ? " · " + c.goal : ""}`;
   $("course-tone-select").value = c.tone || "balanced";
-  $("btn-diagnostic").classList.toggle("hidden", Boolean(c.is_container) || !(c.modules || []).length);
+  $("btn-diagnostic").classList.toggle("hidden", Boolean(c.is_container) || !(c.needs_outline || (c.modules || []).length));
+  $("btn-diagnostic-label").textContent = c.needs_outline ? "Level check" : "Placement check";
 
   renderChatMessages();
+  syncChatLock();
   renderSkillMap();
   renderGaps();
   renderTerms();
@@ -1202,6 +1253,19 @@ function renderChatMessages() {
           <h2>${escapeHtml(c.topic)}</h2>
           <p>This course groups <strong>${(c.children || []).length}</strong> sub-courses. Pick one in the <strong>Skill Map</strong> to start learning, or ask here about the roadmap as a whole.</p>
         </div>
+      </div>`;
+    return;
+  }
+
+  if (!msgs.length && c.needs_outline) {
+    container.innerHTML = `
+      <div class="msg msg-assistant">
+        <div class="msg-meta"><span>Teacher Aristotle</span><span>Ready</span></div>
+        <div class="msg-body">
+          <h2>${escapeHtml(c.topic)}</h2>
+          <p>This course has no outline yet. A short level check lets me build it for your level, or I can build a beginner course right away.</p>
+        </div>
+        ${outlineActionsHtml(c, "msg-actions")}
       </div>`;
     return;
   }
@@ -1255,6 +1319,24 @@ function renderChatMessages() {
   container.scrollTop = container.scrollHeight;
 }
 
+// "Check my level" + "Build without a check" buttons; keeps the busy state across re-renders.
+function outlineActionsHtml(c, cls) {
+  const slug = escapeHtml(c.slug);
+  const busy = state.outlineBusy.has(c.slug);
+  return `<div class="${cls}">
+    <button class="btn btn-primary btn-sm" type="button" data-check-level="${slug}"${busy ? " disabled" : ""}>Check my level</button>
+    <button class="btn btn-secondary btn-sm" type="button" data-build-outline="${slug}"${busy ? ` disabled aria-busy="true"` : ""}>${busy ? "Building your course…" : "Build without a check"}</button>
+  </div>`;
+}
+
+// Chat input and quick prompts stay off until the course has an outline.
+function syncChatLock() {
+  const locked = Boolean(state.currentCourse?.needs_outline);
+  $("chat-input").disabled = locked;
+  $("chat-locked-hint").classList.toggle("hidden", !locked);
+  setChatBusy(state.sendingChat);
+}
+
 function renderSkillMap() {
   const c = state.currentCourse;
   const el = $("tab-map");
@@ -1280,6 +1362,15 @@ function renderSkillMap() {
           })
           .join("")}
       </div>`;
+  }
+  if (c.needs_outline && !children.length && !c.is_container) {
+    el.innerHTML = `
+      <div class="outline-empty">
+        <h3>This course has no outline yet.</h3>
+        <p>Check your level and the outline is built for it, or build a beginner course right away.</p>
+        ${outlineActionsHtml(c, "outline-empty-actions")}
+      </div>`;
+    return;
   }
   if (!c.modules?.length) {
     el.innerHTML =
@@ -1598,15 +1689,16 @@ function formatClock(sec) {
 // ---------- Chat & Actions ----------
 
 function setChatBusy(busy) {
-  $("btn-send-chat").disabled = busy;
+  const off = busy || Boolean(state.currentCourse?.needs_outline);
+  $("btn-send-chat").disabled = off;
   document.querySelectorAll(".quick-prompts .chip").forEach((chip) => {
-    chip.disabled = busy;
+    chip.disabled = off;
   });
 }
 
 async function sendChatMessage(text) {
   const c = state.currentCourse;
-  if (!c || state.sendingChat) return false;
+  if (!c || state.sendingChat || c.needs_outline) return false;
   const trimmed = text.trim();
   if (!trimmed) return false;
 
@@ -1664,6 +1756,8 @@ function setCreateMode(mode) {
   $("create-tab-goal").classList.toggle("active", !isCourse);
   $("form-new-course").classList.toggle("hidden", !isCourse);
   $("form-new-goal").classList.toggle("hidden", isCourse);
+  // Planning model only matters when the backend generates (General Goal); a single course is created empty.
+  $("create-plan-fields").classList.toggle("hidden", isCourse);
 }
 
 function setSettingsCategory(cat) {
@@ -1852,7 +1946,8 @@ async function submitOnboarding() {
 const dg = {
   slug: "",
   topic: "",
-  phase: "intro", // intro | loading | questions | evaluating | results | error
+  mode: "modules", // topic (course has no outline yet) | modules; the start response is authoritative
+  phase: "intro", // intro | loading | questions | evaluating | building | results | error
   errFrom: "", // start | finish
   questions: [],
   answers: [], // { answer, skipped } per question
@@ -1861,6 +1956,8 @@ const dg = {
   token: 0, // bumps whenever the modal is bound to a fresh run; late responses are dropped
   result: null,
 };
+
+const DG_LEVELS = { beginner: "Beginner", intermediate: "Intermediate", advanced: "Advanced" };
 
 function setDgError(msg) {
   const el = $("dg-error");
@@ -1884,6 +1981,8 @@ function resetDiagnostic(slug, topic) {
   dg.token += 1;
   dg.slug = slug;
   dg.topic = topic || "";
+  const cur = state.currentCourse;
+  dg.mode = cur && cur.slug === slug && cur.needs_outline ? "topic" : "modules";
   dg.phase = "intro";
   dg.errFrom = "";
   dg.questions = [];
@@ -1899,20 +1998,54 @@ function dgSaveAnswer() {
   dg.answers[dg.idx] = { answer: text, skipped: text === "" };
 }
 
+function clampPct(v) {
+  return Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+}
+
 function renderDgResults() {
   const res = dg.result || {};
+  const topicMode = res.mode === "topic";
   $("dg-results").innerHTML = (res.results || [])
     .map((r) => {
-      const score = Math.max(0, Math.min(100, Math.round(Number(r.score) || 0)));
+      const score = clampPct(r.score);
+      const title = topicMode ? r.question || r.module || "" : r.module || `Module ${r.module_no}`;
+      const stage = topicMode && r.module ? `<span class="badge badge-muted">${escapeHtml(r.module)}</span>` : "";
+      const nameInner = topicMode
+        ? `<span class="dg-qclamp" title="${escapeHtml(title)}">${escapeHtml(title)}</span>`
+        : escapeHtml(title);
       return `<li class="dg-result ${r.weak ? "weak" : ""}">
-        <span class="dg-result-name">${escapeHtml(r.module || `Module ${r.module_no}`)}${r.weak ? ` <span class="badge badge-warn">Needs work</span>` : ""}</span>
+        <span class="dg-result-name">${stage}${nameInner}${r.weak ? ` <span class="badge badge-warn">Needs work</span>` : ""}</span>
         <span class="dg-result-score">${score}%</span>
         <span class="dg-bar" role="img" aria-label="Score ${score} percent"><span style="width:${score}%"></span></span>
         <p class="dg-verdict">${escapeHtml(r.verdict || "")}</p>
       </li>`;
     })
     .join("");
-  const created = res.created || [];
+
+  const level = DG_LEVELS[res.level];
+  $("dg-level").classList.toggle("hidden", !(topicMode && level));
+  $("dg-level").dataset.level = topicMode && level ? res.level : "";
+  $("dg-level").textContent = level ? `Your level: ${level}` : "";
+  $("dg-summary").classList.toggle("hidden", !(topicMode && res.summary));
+  $("dg-summary").textContent = topicMode ? res.summary || "" : "";
+
+  // Topic mode: the generated outline. Modules mode: the sub-courses created for gaps.
+  $("dg-outline-wrap").classList.toggle("hidden", !topicMode);
+  $("dg-created-wrap").classList.toggle("hidden", topicMode);
+  $("dg-outline").innerHTML = topicMode
+    ? (res.outline || [])
+        .map((m) => {
+          const known = clampPct(m.known);
+          const n = Number(m.unit_count) || 0;
+          return `<li class="dg-outline-row">
+            <span class="dg-outline-name">${escapeHtml(`${m.no}. ${m.name}`)}</span>
+            <span class="module-mini-bar" role="img" aria-label="Known ${known} percent"><span style="width:${known}%"></span></span>
+            <span class="dg-outline-units">${n} unit${n === 1 ? "" : "s"}</span>
+          </li>`;
+        })
+        .join("")
+    : "";
+  const created = topicMode ? [] : res.created || [];
   $("dg-created").innerHTML = created.length
     ? created
         .map(
@@ -1927,16 +2060,27 @@ function renderDgResults() {
 
 function renderDiagnostic(focus = true) {
   const phase = dg.phase;
-  const uiState = phase === "error" ? (dg.errFrom === "finish" ? "questions" : "intro") : phase;
+  const topic = dg.mode === "topic";
+  const building = phase === "building";
+  const uiState = phase === "error" ? (dg.errFrom === "finish" ? "questions" : "intro") : building ? "evaluating" : phase;
   document.querySelectorAll("[data-dg-state]").forEach((el) => {
     el.classList.toggle("hidden", el.dataset.dgState !== uiState);
   });
+  $("modal-diagnostic-title").textContent = topic ? "Level check" : "Placement check";
   $("dg-subtitle").textContent = dg.topic;
+  $("dg-intro").textContent = topic
+    ? `5 quick questions about ${dg.topic}. Your course outline is then built for your level — it is fine not to know.`
+    : "A few quick questions to find what you already know. Honest answers give a better plan — it is fine not to know.";
+  $("dg-eval-text").textContent = building
+    ? "Building your course…"
+    : topic
+      ? "Checking your answers and building your course… this can take up to a minute"
+      : "Checking your answers and building your plan… this can take up to a minute";
   const skip = $("btn-dg-skip");
   const back = $("btn-dg-back");
   const idk = $("btn-dg-idk");
   const primary = $("btn-dg-primary");
-  const busyPhase = phase === "loading" || phase === "evaluating";
+  const busyPhase = phase === "loading" || phase === "evaluating" || building;
   document.querySelector("#form-diagnostic .modal-footer").classList.toggle("hidden", busyPhase);
 
   const last = dg.questions.length - 1;
@@ -1956,8 +2100,9 @@ function renderDiagnostic(focus = true) {
   skip.classList.add("hidden");
   back.classList.add("hidden");
   idk.classList.add("hidden");
+  const skipLabel = topic ? "Skip — build a beginner course" : "Skip for now";
   if (phase === "intro") {
-    skip.textContent = "Skip for now";
+    skip.textContent = skipLabel;
     skip.classList.remove("hidden");
     primary.textContent = "Start";
   } else if (phase === "questions") {
@@ -1966,13 +2111,15 @@ function renderDiagnostic(focus = true) {
     primary.textContent = dg.idx === last ? "Finish" : "Next";
   } else if (phase === "results") {
     renderDgResults();
-    skip.textContent = "Close";
-    skip.classList.remove("hidden");
     primary.textContent = "Start learning";
+    if (dg.result?.mode !== "topic") {
+      skip.textContent = "Close";
+      skip.classList.remove("hidden");
+    }
   } else if (phase === "error") {
     primary.textContent = "Try again";
     if (dg.errFrom === "start") {
-      skip.textContent = "Skip for now";
+      skip.textContent = skipLabel;
       skip.classList.remove("hidden");
     } else {
       back.classList.remove("hidden");
@@ -1987,11 +2134,38 @@ function openDiagnostic(slug, topic) {
   if (!slug) return;
   if (dg.busy) {
     if (dg.slug !== slug) return; // a request for another course is pending
+  } else if (state.outlineBusy.has(slug)) {
+    showToast("This course is being built right now");
+    return;
   } else if (dg.slug !== slug || dg.phase !== "questions") {
     resetDiagnostic(slug, topic);
   }
   $("modal-diagnostic").classList.remove("hidden");
   renderDiagnostic(!dg.busy);
+}
+
+// The outline already exists (409): drop the modal state quietly and show the course as it is.
+async function dgOutlineExists(slug) {
+  if (dg.slug === slug) {
+    dg.token += 1;
+    setDgBusy(false);
+    dg.phase = "intro";
+    dg.questions = [];
+    dg.result = null;
+  }
+  closeModal("modal-diagnostic");
+  showToast("This course already has an outline");
+  try {
+    const course = await api(`/api/courses/${encodeURIComponent(slug)}`);
+    if (state.currentCourse?.slug === slug) {
+      state.currentCourse = course;
+      renderCourseStudio();
+      renderSidebarCourses();
+    }
+  } catch (err) {
+    showToast(err.message, true);
+  }
+  loadDashboard().catch(() => {});
 }
 
 async function dgStart() {
@@ -2023,6 +2197,7 @@ async function dgStart() {
     renderDiagnostic();
     return;
   }
+  dg.mode = res.mode === "topic" ? "topic" : "modules";
   dg.questions = qs;
   dg.answers = qs.map(() => ({ answer: "", skipped: true }));
   dg.idx = 0;
@@ -2065,7 +2240,7 @@ function dgSkipQuestion() {
 
 async function dgFinish() {
   if (dg.busy) return;
-  const { slug, token } = dg;
+  const { slug, token, mode } = dg;
   setDgError("");
   dg.phase = "evaluating";
   setDgBusy(true);
@@ -2075,11 +2250,17 @@ async function dgFinish() {
     return {
       id: q.id,
       module_no: q.module_no,
+      ...(q.stage ? { stage: q.stage } : {}),
       question: q.question,
       answer: a.skipped ? "" : a.answer,
       skipped: Boolean(a.skipped),
     };
   });
+  // In topic mode this call also builds the outline, so the studio buttons show the busy state meanwhile.
+  if (mode === "topic") {
+    state.outlineBusy.add(slug);
+    if (state.currentCourse?.slug === slug) renderCourseStudio();
+  }
   let res;
   try {
     res = await api(`/api/courses/${encodeURIComponent(slug)}/diagnostic/finish`, {
@@ -2087,7 +2268,13 @@ async function dgFinish() {
       body: JSON.stringify({ answers }),
     });
   } catch (err) {
+    state.outlineBusy.delete(slug);
     if (token !== dg.token) return;
+    if (err.status === 409 && mode === "topic") {
+      dgOutlineExists(slug);
+      return;
+    }
+    if (state.currentCourse?.slug === slug) renderCourseStudio();
     setDgBusy(false);
     dg.phase = "error";
     dg.errFrom = "finish";
@@ -2095,14 +2282,19 @@ async function dgFinish() {
     renderDiagnostic();
     return;
   }
-  if (token !== dg.token) return;
-  setDgBusy(false);
-  dg.result = res;
-  dg.phase = "results";
+  state.outlineBusy.delete(slug);
+  // The course changed server-side even if the modal moved on; keep the studio in sync.
   if (state.currentCourse?.slug === slug && res.course) {
     state.currentCourse = res.course;
     renderCourseStudio();
+    renderSidebarCourses();
   }
+  if (token !== dg.token) return;
+  setDgBusy(false);
+  res.mode = res.mode === "topic" ? "topic" : "modules";
+  dg.mode = res.mode;
+  dg.result = res;
+  dg.phase = "results";
   expandCourses([slug]);
   renderDiagnostic();
   try {
@@ -2110,6 +2302,84 @@ async function dgFinish() {
   } catch (err) {
     showToast(err.message, true);
   }
+}
+
+// Builds the outline without a level check (modal Skip in topic mode).
+async function dgBuild() {
+  if (dg.busy || dg.mode !== "topic") return;
+  const { slug, token } = dg;
+  if (state.outlineBusy.has(slug)) return;
+  setDgError("");
+  dg.phase = "building";
+  setDgBusy(true);
+  state.outlineBusy.add(slug);
+  renderDiagnostic();
+  if (state.currentCourse?.slug === slug) renderCourseStudio();
+  let res;
+  try {
+    res = await api(`/api/courses/${encodeURIComponent(slug)}/outline`, {
+      method: "POST",
+      body: JSON.stringify({ level: "beginner" }),
+    });
+  } catch (err) {
+    state.outlineBusy.delete(slug);
+    if (token !== dg.token) return;
+    if (err.status === 409) {
+      dgOutlineExists(slug);
+      return;
+    }
+    if (state.currentCourse?.slug === slug) renderCourseStudio();
+    setDgBusy(false);
+    dg.phase = "intro";
+    renderDiagnostic();
+    setDgError(err.message || "Could not build your course.");
+    return;
+  }
+  state.outlineBusy.delete(slug);
+  if (state.currentCourse?.slug === slug && res.course) {
+    state.currentCourse = res.course;
+    renderCourseStudio();
+    renderSidebarCourses();
+  }
+  if (token !== dg.token) return;
+  setDgBusy(false);
+  dg.token += 1;
+  dg.phase = "intro";
+  closeModal("modal-diagnostic");
+  showToast("Course outline ready");
+  loadDashboard().catch(() => {});
+}
+
+// Studio / dashboard "Build without a check": same call, busy state lives on the button.
+async function buildOutlineInline(slug) {
+  if (!slug || state.outlineBusy.has(slug) || (dg.busy && dg.slug === slug)) return;
+  state.outlineBusy.add(slug);
+  if (state.currentCourse?.slug === slug) renderCourseStudio();
+  try {
+    const res = await api(`/api/courses/${encodeURIComponent(slug)}/outline`, {
+      method: "POST",
+      body: JSON.stringify({ level: "beginner" }),
+    });
+    state.outlineBusy.delete(slug);
+    if (state.currentCourse?.slug === slug && res.course) state.currentCourse = res.course;
+    showToast("Course outline ready");
+  } catch (err) {
+    state.outlineBusy.delete(slug);
+    if (err.status === 409) {
+      showToast("This course already has an outline");
+      try {
+        const course = await api(`/api/courses/${encodeURIComponent(slug)}`);
+        if (state.currentCourse?.slug === slug) state.currentCourse = course;
+      } catch { /* keep the current view */ }
+    } else {
+      showToast(err.message, true);
+    }
+  }
+  if (state.currentCourse?.slug === slug) {
+    renderCourseStudio();
+    renderSidebarCourses();
+  }
+  loadDashboard().catch(() => {});
 }
 
 function dgPrimary() {
@@ -2120,10 +2390,18 @@ function dgPrimary() {
     if (dg.errFrom === "start") dgStart();
     else dgFinish();
   } else if (dg.phase === "results") {
-    const first = dg.result?.created?.[0]?.slug;
+    const slug = dg.slug;
+    const first = dg.result?.mode === "topic" ? "" : dg.result?.created?.[0]?.slug;
     closeModal("modal-diagnostic");
     if (first) openCourse(first);
+    else if (dg.result?.mode === "topic" && state.currentCourse?.slug !== slug) openCourse(slug);
   }
+}
+
+function dgSkip() {
+  if (dg.busy) return;
+  if (dg.mode === "topic" && (dg.phase === "intro" || (dg.phase === "error" && dg.errFrom === "start"))) dgBuild();
+  else closeModal("modal-diagnostic");
 }
 
 function bindDiagnosticEvents() {
@@ -2131,7 +2409,7 @@ function bindDiagnosticEvents() {
     e.preventDefault();
     dgPrimary();
   });
-  $("btn-dg-skip").addEventListener("click", () => closeModal("modal-diagnostic"));
+  $("btn-dg-skip").addEventListener("click", dgSkip);
   $("btn-dg-back").addEventListener("click", dgBack);
   $("btn-dg-idk").addEventListener("click", dgSkipQuestion);
   $("dg-answer").addEventListener("input", dgSaveAnswer);
@@ -2365,6 +2643,21 @@ function bindEvents() {
       openCreateModal("course", addChildBtn.dataset.addChild);
       return;
     }
+    const checkBtn = e.target.closest("[data-check-level]");
+    if (checkBtn) {
+      e.stopPropagation();
+      const slug = checkBtn.dataset.checkLevel;
+      if (state.currentCourse?.slug !== slug) await openCourse(slug);
+      const cur = state.currentCourse;
+      if (cur?.slug === slug) openDiagnostic(slug, cur.topic);
+      return;
+    }
+    const buildBtn = e.target.closest("[data-build-outline]");
+    if (buildBtn) {
+      e.stopPropagation();
+      buildOutlineInline(buildBtn.dataset.buildOutline);
+      return;
+    }
     const toggleHabitBtn = e.target.closest("[data-toggle-habit]");
     if (toggleHabitBtn) {
       try {
@@ -2573,8 +2866,8 @@ function bindEvents() {
   $("form-new-course").addEventListener("submit", async (e) => {
     e.preventDefault();
     const btn = $("btn-submit-course");
+    if (btn.disabled) return; // double submit (Enter + click)
     btn.disabled = true;
-    btn.textContent = "Generating...";
     try {
       const parentSlug = $("nc-parent")?.value || "";
       const res = await api("/api/courses", {
@@ -2585,23 +2878,24 @@ function bindEvents() {
           goal: $("nc-goal").value.trim(),
           target: Number($("nc-target").value) || 80,
           minutes: Number($("nc-minutes").value) || 45,
-          provider: $("create-provider-select").value,
-          model: $("create-model-select").value,
-          auto_generate: true,
+          auto_generate: false,
         }),
       });
       closeModal("modal-create");
       $("form-new-course").reset();
       if (parentSlug) expandCourses([parentSlug]);
-      await loadDashboard();
-      showToast(`Course "${res.course.topic}" created (${res.generated_by})`);
+      try {
+        await loadDashboard();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+      showToast(`Course "${res.course.topic}" created`);
       await openCourse(res.course.slug);
       if (state.currentCourse?.slug === res.course.slug) openDiagnostic(res.course.slug, res.course.topic);
     } catch (err) {
       showToast(err.message, true);
     } finally {
       btn.disabled = false;
-      btn.textContent = "Generate & Create Course";
     }
   });
 

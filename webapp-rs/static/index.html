@@ -323,7 +323,7 @@
                 <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
                 <path d="m9 14 2 2 4-4"></path>
               </svg>
-              <span>Placement check</span>
+              <span id="btn-diagnostic-label">Placement check</span>
             </button>
             <span class="pomo-pill-wrap">
               <button id="btn-studio-pomo" class="toggle-pill pomo-pill" type="button" aria-pressed="false" aria-label="Start 25 minute focus timer">
@@ -366,6 +366,8 @@
               <button class="chip" type="button" data-prompt="Give me a teach-back prompt for the current unit.">Teach-back</button>
               <button class="chip" type="button" data-prompt="Give me a concise summary of my progress, strong points, and weak points.">Summary</button>
             </div>
+
+            <p id="chat-locked-hint" class="chat-locked-hint hidden" role="status">The tutor unlocks once this course has an outline. Check your level or build the course first.</p>
 
             <form id="chat-form" class="chat-composer">
               <textarea id="chat-input" rows="2" placeholder="Answer the tutor's question or ask anything about this course... (Enter to send, Shift+Enter for newline)" required></textarea>
@@ -552,7 +554,7 @@
 
       <form id="form-diagnostic" class="modal-form" novalidate>
         <div class="ob-step" data-dg-state="intro">
-          <p class="dg-text">A few quick questions to find what you already know. Honest answers give a better plan &mdash; it is fine not to know.</p>
+          <p id="dg-intro" class="dg-text">A few quick questions to find what you already know. Honest answers give a better plan &mdash; it is fine not to know.</p>
         </div>
 
         <div class="ob-step hidden" data-dg-state="loading">
@@ -579,14 +581,22 @@
         <div class="ob-step hidden" data-dg-state="evaluating">
           <div class="ob-loading" role="status" aria-live="polite">
             <span class="ob-spinner" aria-hidden="true"></span>
-            <span>Checking your answers and building your plan&hellip; this can take up to a minute</span>
+            <span id="dg-eval-text">Checking your answers and building your plan&hellip; this can take up to a minute</span>
           </div>
         </div>
 
         <div class="ob-step hidden" data-dg-state="results">
+          <div id="dg-level" class="dg-level hidden"></div>
+          <p id="dg-summary" class="dg-text dg-summary hidden"></p>
           <ul id="dg-results" class="dg-results"></ul>
-          <h3 class="ob-summary-title">New sub-courses for your gaps</h3>
-          <div id="dg-created" class="dg-created"></div>
+          <div id="dg-outline-wrap" class="hidden">
+            <h3 class="ob-summary-title">Your course</h3>
+            <ol id="dg-outline" class="dg-outline"></ol>
+          </div>
+          <div id="dg-created-wrap">
+            <h3 class="ob-summary-title">New sub-courses for your gaps</h3>
+            <div id="dg-created" class="dg-created"></div>
+          </div>
         </div>
 
         <p id="dg-error" class="ob-error hidden" role="alert"></p>
@@ -619,8 +629,8 @@
         <button id="create-tab-goal" class="tab" type="button" data-create-mode="goal">General Goal (Auto-Generate Courses)</button>
       </div>
 
-      <!-- AI Provider & Model for Plan Generation -->
-      <div class="field-row" style="margin-bottom: 14px;">
+      <!-- AI Provider & Model for Plan Generation (General Goal tab only; a single course is created empty) -->
+      <div id="create-plan-fields" class="field-row hidden" style="margin-bottom: 14px;">
         <div class="field">
           <label for="create-provider-select" class="label-with-tip">
             <span>Planning Provider</span>
@@ -645,7 +655,8 @@
       <form id="form-new-course" class="modal-form">
         <div class="field">
           <label for="nc-topic">Course Topic</label>
-          <input id="nc-topic" type="text" placeholder="e.g. Distributed Consensus (Raft), PostgreSQL Indexing, Go Concurrency" required />
+          <input id="nc-topic" type="text" placeholder="e.g. Distributed Consensus (Raft), PostgreSQL Indexing, Go Concurrency" required aria-describedby="nc-topic-hint" />
+          <span class="field-hint" id="nc-topic-hint">Next: a short level check, then your course is built for your level.</span>
         </div>
         <div class="field">
           <label for="nc-parent">Parent course</label>
@@ -689,7 +700,7 @@
         </div>
         <div class="modal-footer">
           <button class="btn btn-ghost" type="button" data-close="modal-create">Cancel</button>
-          <button id="btn-submit-course" class="btn btn-primary" type="submit">Generate &amp; Create Course</button>
+          <button id="btn-submit-course" class="btn btn-primary" type="submit">Create Course</button>
         </div>
       </form>
 

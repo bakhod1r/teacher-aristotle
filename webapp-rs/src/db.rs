@@ -259,8 +259,28 @@ impl CourseTree {
             ("children".into(), json!(kids)),
             ("rollup".into(), json!(self.rollup(id))),
             ("is_container".into(), json!(!node.has_modules && !kids.is_empty())),
+            ("needs_outline".into(), json!(!node.has_modules && kids.is_empty())),
         ]
     }
+}
+
+/// Why `add_outline` did not write anything.
+#[derive(Debug, PartialEq)]
+pub enum OutlineError {
+    NotFound,
+    HasOutline,
+    Db(String),
+}
+
+/// Unit code to focus after an outline insert: the first unit of the first module whose stored
+/// `diag` is below 60 (missing counts as 0), else the very first unit.
+pub fn pick_focus_unit(modules: &[ModuleSeed]) -> Option<String> {
+    let code = |mi: usize| format!("{}.1", mi + 1);
+    modules
+        .iter()
+        .position(|m| !m.units.is_empty() && m.diag.unwrap_or(0) < 60)
+        .map(code)
+        .or_else(|| modules.iter().position(|m| !m.units.is_empty()).map(code))
 }
 
 pub struct AristotleDB {
@@ -815,6 +835,58 @@ impl AristotleDB {
         };
         self.get_course_detail(&slug)
             .ok_or_else(|| "Failed to load created course".to_string())
+    }
+
+    /// Inserts a whole outline into an EMPTY course in one transaction and sets the focus unit
+    /// (see `pick_focus_unit`). Refuses (writing nothing) when the course already has modules.
+    /// `evidence` rows are stored verbatim.
+    pub fn add_outline(&self, slug: &str, modules: &[ModuleSeed], evidence: &[String]) -> Result<(), OutlineError> {
+        let db_err = |e: rusqlite::Error| OutlineError::Db(e.to_string());
+        let guard = self.conn.lock().map_err(|_| OutlineError::Db("DB lock poisoned".into()))?;
+        let tx = guard.unchecked_transaction().map_err(db_err)?;
+        let conn: &Connection = &tx;
+        let cid: i64 = conn
+            .query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+            .optional()
+            .map_err(db_err)?
+            .ok_or(OutlineError::NotFound)?;
+        let existing: i64 = conn
+            .query_row("SELECT COUNT(*) FROM modules WHERE course_id = ?1", params![cid], |r| r.get(0))
+            .map_err(db_err)?;
+        if existing > 0 {
+            return Err(OutlineError::HasOutline);
+        }
+        let ts = now_iso();
+        for (idx, m) in modules.iter().enumerate() {
+            let no = (idx + 1) as i64;
+            conn.execute(
+                "INSERT INTO modules(course_id, no, name, diag_score) VALUES (?1, ?2, ?3, ?4)",
+                params![cid, no, m.name.trim(), m.diag],
+            )
+            .map_err(db_err)?;
+            let mid = conn.last_insert_rowid();
+            for (uidx, u) in m.units.iter().enumerate() {
+                let sc = u.score.or(m.diag).unwrap_or(10);
+                conn.execute(
+                    "INSERT INTO units(course_id, module_id, unit_code, name, score) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![cid, mid, format!("{no}.{}", uidx + 1), u.name.trim(), sc],
+                )
+                .map_err(db_err)?;
+            }
+        }
+        conn.execute(
+            "UPDATE courses SET focus_unit = ?1, updated_at = ?2 WHERE id = ?3",
+            params![pick_focus_unit(modules), ts, cid],
+        )
+        .map_err(db_err)?;
+        for e in evidence {
+            conn.execute(
+                "INSERT INTO evidence(course_id, entry, created_at) VALUES (?1, ?2, ?3)",
+                params![cid, e, ts],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
     }
 
     /// Topics of the direct children of a course.
@@ -2282,5 +2354,67 @@ mod tests {
         assert_eq!(db.child_topics(pid), vec!["Fix M2".to_string()]);
         let d = db.get_course_detail(slug).unwrap();
         assert_eq!(d["children"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_add_outline_rules_and_refusal() {
+        let db = temp_db();
+        let parent = mk(&db, "Parent", None, None);
+        let pid = parent["id"].as_i64().unwrap();
+        let c = db
+            .create_course_in("Kid", "English", "g", 80, "balanced", 45, None, Some(pid), &[])
+            .unwrap();
+        let slug = c["slug"].as_str().unwrap();
+        let u = |n: &str, s: i64| UnitSeed { name: n.into(), score: Some(s) };
+        let mods = vec![
+            ModuleSeed { name: "A".into(), diag: Some(80), units: vec![u("a1", 59), u("a2", 59)] },
+            ModuleSeed { name: "B".into(), diag: Some(10), units: vec![u("b1", 10), u("b2", 10)] },
+            ModuleSeed { name: "C".into(), diag: Some(10), units: vec![] },
+        ];
+        db.add_outline(slug, &mods, &["2026-01-01 level check: beginner".into()]).unwrap();
+        let d = db.get_course_detail(slug).unwrap();
+        let m = d["modules"].as_array().unwrap();
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[0]["diag_score"], 80);
+        assert_eq!(m[0]["units"][0]["score"], 59);
+        assert_eq!(m[1]["units"][1]["unit_code"], "2.2");
+        assert_eq!(m[1]["units"][1]["score"], 10);
+        assert_eq!(d["focus_unit"], "2.1");
+        assert_eq!(d["parent_slug"], "parent");
+        assert_eq!(d["depth"], 1);
+        assert_eq!(d["needs_outline"], false);
+        assert!(db.export_evidence_for_test(slug).iter().any(|e| e.ends_with("level check: beginner")));
+        assert_eq!(db.add_outline(slug, &mods, &[]), Err(OutlineError::HasOutline));
+        assert_eq!(db.get_course_detail(slug).unwrap()["modules"].as_array().unwrap().len(), 3);
+        assert_eq!(db.add_outline("nope", &mods, &[]), Err(OutlineError::NotFound));
+    }
+
+    #[test]
+    fn test_pick_focus_unit() {
+        let m = |diag: i64, n: usize| ModuleSeed {
+            name: "m".into(),
+            diag: Some(diag),
+            units: (0..n).map(|i| UnitSeed { name: format!("u{i}"), score: None }).collect(),
+        };
+        assert_eq!(pick_focus_unit(&[m(70, 2), m(10, 0), m(30, 3)]), Some("3.1".into()));
+        assert_eq!(pick_focus_unit(&[m(90, 2), m(60, 2)]), Some("1.1".into()));
+        assert_eq!(pick_focus_unit(&[m(10, 0)]), None);
+    }
+
+    #[test]
+    fn test_needs_outline_flag() {
+        let db = temp_db();
+        let empty = mk(&db, "Empty", None, None);
+        assert_eq!(empty["needs_outline"], true);
+        assert_eq!(empty["is_container"], false);
+        let full = mk(&db, "Full", None, Some(10));
+        assert_eq!(full["needs_outline"], false);
+        let pid = empty["id"].as_i64().unwrap();
+        mk(&db, "Child", Some(pid), Some(10));
+        let cont = db.get_course_detail("empty").unwrap();
+        assert_eq!(cont["is_container"], true);
+        assert_eq!(cont["needs_outline"], false);
+        let listed = db.list_courses();
+        assert!(listed.iter().all(|c| c["needs_outline"].is_boolean()));
     }
 }

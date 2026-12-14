@@ -713,6 +713,43 @@ pub fn fallback_course_modules(topic: &str) -> Vec<ModuleSeed> {
     ]
 }
 
+/// Options for `generate_course_outline`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutlineOpts<'a> {
+    /// "beginner" | "intermediate" | "advanced": passed to the model as a hint.
+    pub level: Option<&'a str>,
+    /// Give every module 3-4 units (instead of only the first module).
+    pub units_everywhere: bool,
+}
+
+/// Parses the outline reply into seeds. `None` when fewer than 2 modules are present.
+pub fn parse_outline_modules(parsed: &Value, units_everywhere: bool) -> Option<Vec<ModuleSeed>> {
+    let mods = parsed["modules"].as_array().filter(|m| m.len() >= 2)?;
+    let mut out = Vec::new();
+    for (idx, m) in mods.iter().take(7).enumerate() {
+        let name = m["name"].as_str().unwrap_or("Module").to_string();
+        let (with_units, cap) = if units_everywhere { (true, 4) } else { (idx == 0, 6) };
+        let units: Vec<UnitSeed> = if with_units {
+            m["units"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|u| u.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(cap)
+                        .map(|s| UnitSeed { name: s.to_string(), score: Some(10) })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+        out.push(ModuleSeed { name, diag: if idx == 0 { Some(10) } else { None }, units });
+    }
+    Some(out)
+}
+
 pub async fn generate_course_outline(
     http: &Client,
     db: &AristotleDB,
@@ -720,21 +757,39 @@ pub async fn generate_course_outline(
     goal: &str,
     provider: Option<&str>,
     model: Option<&str>,
+    opts: OutlineOpts<'_>,
 ) -> (Vec<ModuleSeed>, String) {
+    let level_line = match opts.level.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(l) => format!(
+            "Student level: {l}. Start the course where a {l} student should begin and compress what they already know.\n"
+        ),
+        None => String::new(),
+    };
+    let units_rule = if opts.units_everywhere {
+        "Design 4-6 modules; EVERY module has 3-4 bite-sized units (one idea each)."
+    } else {
+        "Only the first module needs units."
+    };
+    let tail = if opts.units_everywhere {
+        r#""units": ["Unit 2.1", "Unit 2.2", "Unit 2.3"]"#
+    } else {
+        r#""units": []"#
+    };
     let prompt = format!(
         r#"Create a structured Teacher Aristotle curriculum for:
 Topic: {topic}
 Student Goal: {}
+{level_line}{units_rule}
 Write every module and unit title in the same language as the Topic text above (do not translate it to English unless the topic is in English).
 
 Return ONLY valid JSON:
 {{
   "modules": [
     {{ "name": "Module 1 title", "units": ["Unit 1.1", "Unit 1.2", "Unit 1.3", "Unit 1.4"] }},
-    {{ "name": "Module 2 title", "units": [] }},
-    {{ "name": "Module 3 title", "units": [] }},
-    {{ "name": "Module 4 title", "units": [] }},
-    {{ "name": "Module 5 title", "units": [] }}
+    {{ "name": "Module 2 title", {tail} }},
+    {{ "name": "Module 3 title", {tail} }},
+    {{ "name": "Module 4 title", {tail} }},
+    {{ "name": "Module 5 title", {tail} }}
   ]
 }}"#,
         if goal.is_empty() { "Deep practical mastery" } else { goal }
@@ -743,33 +798,10 @@ Return ONLY valid JSON:
     let turns = vec![ChatTurn { role: "user".into(), content: prompt }];
     if let Ok((raw, prov, used_m)) = call_llm(http, db, "You are a curriculum architect. Output strict JSON only.", &turns, provider, model, true, "plan").await
         && let Some(parsed) = extract_json_block(&raw)
-            && let Some(mods) = parsed["modules"].as_array()
-                && mods.len() >= 2 {
-                    let mut out = Vec::new();
-                    for (idx, m) in mods.iter().take(7).enumerate() {
-                        let name = m["name"].as_str().unwrap_or("Module").to_string();
-                        let units: Vec<UnitSeed> = if idx == 0 {
-                            m["units"]
-                                .as_array()
-                                .map(|arr| {
-                                    arr.iter()
-                                        .take(6)
-                                        .filter_map(|u| u.as_str())
-                                        .map(|s| UnitSeed { name: s.to_string(), score: Some(10) })
-                                        .collect()
-                                })
-                                .unwrap_or_default()
-                        } else {
-                            vec![]
-                        };
-                        out.push(ModuleSeed {
-                            name,
-                            diag: if idx == 0 { Some(10) } else { None },
-                            units,
-                        });
-                    }
-                    return (out, format!("ai:{prov}/{used_m}"));
-                }
+        && let Some(out) = parse_outline_modules(&parsed, opts.units_everywhere)
+    {
+        return (out, format!("ai:{prov}/{used_m}"));
+    }
     (fallback_course_modules(topic), "template".into())
 }
 
@@ -886,6 +918,8 @@ pub struct DiagQuestion {
     pub module_no: i64,
     pub module: String,
     pub question: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -899,6 +933,9 @@ pub struct DiagAnswer {
     pub answer: String,
     #[serde(default)]
     pub skipped: bool,
+    /// Topic mode only: "basics" | "core" | "advanced" (defaults to "core").
+    #[serde(default)]
+    pub stage: String,
 }
 
 impl DiagAnswer {
@@ -957,6 +994,7 @@ pub fn fallback_questions(modules: &[(i64, String)]) -> Vec<DiagQuestion> {
                 module_no: *no,
                 module: name.clone(),
                 question: template_question(name, repeat),
+                stage: None,
             }
         })
         .collect()
@@ -976,7 +1014,7 @@ pub fn parse_questions(raw: &str, modules: &[(i64, String)]) -> Option<Vec<DiagQ
         if q.is_empty() {
             return None;
         }
-        out.push(DiagQuestion { id: i as i64 + 1, module_no: modules[mi].0, module: modules[mi].1.clone(), question: q.to_string() });
+        out.push(DiagQuestion { id: i as i64 + 1, module_no: modules[mi].0, module: modules[mi].1.clone(), question: q.to_string(), stage: None });
     }
     Some(out)
 }
@@ -1178,6 +1216,279 @@ pub fn topic_exists(existing: &[String], topic: &str) -> bool {
     existing.iter().any(|e| e.trim().to_lowercase() == t)
 }
 
+// ---------- Level check for an empty course (topic mode) ----------
+
+/// Normalizes a stage string; unknown or empty -> "core".
+pub fn norm_stage(s: &str) -> &'static str {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "basics" | "basic" => "basics",
+        "advanced" => "advanced",
+        _ => "core",
+    }
+}
+
+pub fn stage_label(stage: &str) -> &'static str {
+    match norm_stage(stage) {
+        "basics" => "Basics",
+        "advanced" => "Advanced",
+        _ => "Core",
+    }
+}
+
+fn topic_question(id: i64, stage: &'static str, question: String) -> DiagQuestion {
+    DiagQuestion { id, module_no: 0, module: stage_label(stage).into(), question, stage: Some(stage.into()) }
+}
+
+/// Five template questions about the topic: basics, basics, core, core, advanced.
+pub fn topic_fallback_questions(topic: &str) -> Vec<DiagQuestion> {
+    [
+        ("basics", format!("What is {topic} and what problem does it solve?")),
+        ("basics", format!("Explain one core concept of {topic} in your own words.")),
+        ("core", format!("Describe how you would use {topic} in a real task.")),
+        ("core", format!("What common mistakes or trade-offs do you know in {topic}?")),
+        ("advanced", format!("Explain an advanced aspect of {topic} you have worked with.")),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (stage, q))| topic_question(i as i64 + 1, stage, q))
+    .collect()
+}
+
+/// Parses the topic-question reply: needs 5 non-empty questions; stages are forced to 2/2/1.
+pub fn parse_topic_questions(raw: &str) -> Option<Vec<DiagQuestion>> {
+    let v = extract_json_block(raw)?;
+    let arr = v["questions"].as_array().filter(|a| a.len() >= 5)?;
+    let stages = ["basics", "basics", "core", "core", "advanced"];
+    let mut out = Vec::new();
+    for (i, stage) in stages.iter().enumerate() {
+        let q = arr[i]["question"].as_str().or_else(|| arr[i].as_str())?.trim();
+        if q.is_empty() {
+            return None;
+        }
+        out.push(topic_question(i as i64 + 1, stage, q.to_string()));
+    }
+    Some(out)
+}
+
+pub async fn generate_topic_questions(
+    http: &Client,
+    db: &AristotleDB,
+    topic: &str,
+    goal: &str,
+    path: &str,
+) -> (Vec<DiagQuestion>, String) {
+    let prompt = format!(
+        r#"Course topic: {topic}
+Student goal: {}
+Part of: {}
+
+Write a level check with exactly 5 short open questions about this topic that climb in difficulty: 2 fundamentals ("basics"), 2 core/intermediate ("core"), 1 advanced ("advanced"), in that order.
+
+Rules:
+- Open questions that reveal real understanding: not yes/no, not trivia, answerable in 1-3 sentences.
+- Write in the same language as the topic text.
+
+Return ONLY valid JSON: {{"questions":[{{"stage":"basics","question":"..."}}]}} with 5 entries."#,
+        if goal.trim().is_empty() { "(none)" } else { goal.trim() },
+        if path.trim().is_empty() { "(top level)" } else { path.trim() },
+    );
+    let turns = vec![ChatTurn { role: "user".into(), content: prompt }];
+    if let Ok((raw, prov, m)) =
+        call_llm(http, db, "You are a placement examiner. Output strict JSON only.", &turns, None, None, true, "plan").await
+        && let Some(qs) = parse_topic_questions(&raw)
+    {
+        return (qs, format!("ai:{prov}/{m}"));
+    }
+    (topic_fallback_questions(topic), "template".into())
+}
+
+/// One designed module with how much of it the student already showed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedModule {
+    pub name: String,
+    pub known: i64,
+    pub units: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopicGrade {
+    pub id: i64,
+    pub score: i64,
+    pub verdict: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TopicPlan {
+    pub level: String,
+    pub summary: String,
+    pub grades: Vec<TopicGrade>,
+    pub modules: Vec<PlannedModule>,
+}
+
+/// Level from per-answer scores: no scores or average < 30 -> beginner, >= 65 -> advanced, else intermediate.
+pub fn level_from_scores(scores: &[i64]) -> &'static str {
+    if scores.is_empty() {
+        return "beginner";
+    }
+    let avg = scores.iter().sum::<i64>() as f64 / scores.len() as f64;
+    if avg < 30.0 {
+        "beginner"
+    } else if avg >= 65.0 {
+        "advanced"
+    } else {
+        "intermediate"
+    }
+}
+
+fn answer_text(a: &DiagAnswer) -> &str {
+    if a.is_skipped() { "(student does not know)" } else { a.answer.trim() }
+}
+
+/// Template plan: skipped 10 / answered 40, level from the average, template modules.
+pub fn fallback_topic_plan(topic: &str, answers: &[DiagAnswer]) -> TopicPlan {
+    let grades: Vec<TopicGrade> = answers
+        .iter()
+        .map(|a| {
+            let skipped = a.is_skipped();
+            TopicGrade {
+                id: a.id,
+                score: if skipped { 10 } else { 40 },
+                verdict: if skipped { "Not known yet".into() } else { "Needs review".into() },
+            }
+        })
+        .collect();
+    let scores: Vec<i64> = grades.iter().map(|g| g.score).collect();
+    let level = level_from_scores(&scores);
+    TopicPlan {
+        level: level.into(),
+        summary: format!("Level check finished ({level}). The course starts from the foundations of {topic}."),
+        grades,
+        modules: fallback_course_modules(topic)
+            .into_iter()
+            .map(|m| PlannedModule { name: m.name, known: 0, units: m.units.into_iter().map(|u| u.name).collect() })
+            .collect(),
+    }
+}
+
+/// Parses the combined grade + outline reply. `None` when no usable module list (>= 2 modules).
+/// Missing per-answer grades fall back to the template score.
+pub fn parse_topic_plan(raw: &str, answers: &[DiagAnswer]) -> Option<TopicPlan> {
+    let v = extract_json_block(raw)?;
+    let mods = v["modules"].as_array()?;
+    let mut modules = Vec::new();
+    for m in mods.iter().take(6) {
+        let name = m["name"].as_str().or_else(|| m.as_str()).unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        let units: Vec<String> = m["units"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|u| u.as_str()).map(str::trim).filter(|s| !s.is_empty()).take(4).map(String::from).collect())
+            .unwrap_or_default();
+        modules.push(PlannedModule { name: name.to_string(), known: clamp_score(&m["known"]).unwrap_or(0), units });
+    }
+    if modules.len() < 2 {
+        return None;
+    }
+    let fb = fallback_topic_plan("", answers);
+    let empty = vec![];
+    let graded = v["answers"].as_array().unwrap_or(&empty);
+    let grades: Vec<TopicGrade> = fb
+        .grades
+        .iter()
+        .map(|f| {
+            let hit = graded.iter().find(|g| g["id"].as_i64() == Some(f.id) || g["id"].as_str().and_then(|s| s.trim().parse().ok()) == Some(f.id));
+            match hit.and_then(|g| Some((clamp_score(&g["score"])?, g))) {
+                Some((score, g)) => TopicGrade {
+                    id: f.id,
+                    score,
+                    verdict: g["verdict"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&f.verdict).to_string(),
+                },
+                None => f.clone(),
+            }
+        })
+        .collect();
+    let level = match v["level"].as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("beginner") => "beginner",
+        Some("intermediate") => "intermediate",
+        Some("advanced") => "advanced",
+        _ => level_from_scores(&grades.iter().map(|g| g.score).collect::<Vec<_>>()),
+    };
+    let summary = v["summary"].as_str().map(str::trim).filter(|s| !s.is_empty()).map_or_else(
+        || format!("Level check finished ({level})."),
+        String::from,
+    );
+    Some(TopicPlan { level: level.into(), summary, grades, modules })
+}
+
+/// Planned modules -> seeds: `diag` = known clamped to 0-100 but at least 10; every unit
+/// scores `min(known, 59)` clamped to 10-59.
+pub fn plan_to_seeds(modules: &[PlannedModule]) -> Vec<ModuleSeed> {
+    modules
+        .iter()
+        .map(|m| {
+            let known = m.known.clamp(0, 100);
+            let unit_score = known.min(59).clamp(10, 59);
+            ModuleSeed {
+                name: m.name.clone(),
+                diag: Some(known.max(10)),
+                units: m.units.iter().map(|u| UnitSeed { name: u.clone(), score: Some(unit_score) }).collect(),
+            }
+        })
+        .collect()
+}
+
+/// Grades the level check and designs the course in one call; template plan on any failure.
+pub async fn grade_and_design(
+    http: &Client,
+    db: &AristotleDB,
+    topic: &str,
+    goal: &str,
+    path: &str,
+    answers: &[DiagAnswer],
+) -> (TopicPlan, String) {
+    let qa: Vec<String> = answers
+        .iter()
+        .map(|a| {
+            format!("Q{} [{}]: {}\nAnswer: {}", a.id, norm_stage(&a.stage), a.question.trim(), answer_text(a))
+        })
+        .collect();
+    let prompt = format!(
+        r#"Course topic: {topic}
+Student goal: {}
+Part of: {}
+
+Level check answers:
+{}
+
+Do two things at once.
+1. Grade each answer strictly: skipped 0-10, vague or partly wrong 20-45, correct basics 50-70, precise with reasoning 75-90.
+2. Design the course: 4-6 modules ordered from where THIS student should start to mastery. Skip or compress what they demonstrably know, expand what they do not. "known" = how much of that module the student already showed (0 for unseen material). Every module gets 3-4 bite-sized units, one idea each.
+Write titles, verdicts and the summary in the language the student answered in (the language of the topic if everything was skipped).
+
+Return ONLY valid JSON:
+{{"level":"beginner|intermediate|advanced","summary":"one or two sentences: what they already know and what the course will focus on","answers":[{{"id":1,"score":0,"verdict":"short"}}],"modules":[{{"name":"module title","known":0,"units":["unit","unit","unit"]}}]}}"#,
+        if goal.trim().is_empty() { "(none)" } else { goal.trim() },
+        if path.trim().is_empty() { "(top level)" } else { path.trim() },
+        qa.join("\n\n"),
+    );
+    let turns = vec![ChatTurn { role: "user".into(), content: prompt }];
+    if let Ok((raw, prov, m)) =
+        call_llm(http, db, "You are a strict placement grader and curriculum architect. Output strict JSON only.", &turns, None, None, true, "plan").await
+        && let Some(plan) = parse_topic_plan(&raw, answers)
+    {
+        return (plan, format!("ai:{prov}/{m}"));
+    }
+    (fallback_topic_plan(topic, answers), "template".into())
+}
+
+/// Evidence lines for an applied plan: one for the level, one per module.
+pub fn plan_evidence(date: &str, plan: &TopicPlan) -> Vec<String> {
+    let mut ev = vec![format!("{date} level check: {}", plan.level)];
+    ev.extend(plan.modules.iter().map(|m| format!("{date} outline module \"{}\": known {}", m.name, m.known.clamp(0, 100))));
+    ev
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,7 +1537,7 @@ mod tests {
     }
 
     fn ans(no: i64, text: &str, skipped: bool) -> DiagAnswer {
-        DiagAnswer { id: no, module_no: no, question: "q".into(), answer: text.into(), skipped }
+        DiagAnswer { id: no, module_no: no, question: "q".into(), answer: text.into(), skipped, stage: String::new() }
     }
 
     #[test]
@@ -1315,5 +1626,111 @@ mod tests {
         let ex = vec!["  Fix B ".to_string()];
         assert!(topic_exists(&ex, "fix b"));
         assert!(!topic_exists(&ex, "Fix C"));
+    }
+
+    fn tans(id: i64, text: &str, skipped: bool) -> DiagAnswer {
+        DiagAnswer { id, module_no: 0, question: format!("q{id}"), answer: text.into(), skipped, stage: "basics".into() }
+    }
+
+    #[test]
+    fn topic_template_questions() {
+        let qs = topic_fallback_questions("Docker");
+        assert_eq!(qs.len(), 5);
+        let st: Vec<_> = qs.iter().map(|q| q.stage.clone().unwrap()).collect();
+        assert_eq!(st, ["basics", "basics", "core", "core", "advanced"]);
+        assert_eq!(qs[0].question, "What is Docker and what problem does it solve?");
+        assert_eq!(qs[4].module, "Advanced");
+        assert!(qs.iter().all(|q| q.module_no == 0));
+        assert_eq!(qs[3].id, 4);
+        let v = serde_json::to_value(&qs[0]).unwrap();
+        assert_eq!(v["stage"], "basics");
+        assert!(serde_json::to_value(&fallback_questions(&mods3())[0]).unwrap().get("stage").is_none());
+    }
+
+    #[test]
+    fn topic_parse_questions() {
+        let raw = r#"{"questions":[{"stage":"x","question":"a?"},{"question":"b?"},"c?",{"question":"d?"},{"question":"e?"}]}"#;
+        let qs = parse_topic_questions(raw).unwrap();
+        assert_eq!(qs.len(), 5);
+        assert_eq!(qs[2].question, "c?");
+        assert_eq!(qs[2].stage.as_deref(), Some("core"));
+        assert!(parse_topic_questions(r#"{"questions":[{"question":"a"}]}"#).is_none());
+        assert!(parse_topic_questions(r#"{"questions":[{"question":""},{"question":"b"},{"question":"c"},{"question":"d"},{"question":"e"}]}"#).is_none());
+    }
+
+    #[test]
+    fn topic_level_fallback() {
+        assert_eq!(level_from_scores(&[]), "beginner");
+        assert_eq!(level_from_scores(&[10, 10, 10, 10, 10]), "beginner");
+        assert_eq!(level_from_scores(&[40, 40, 10, 10, 10]), "beginner");
+        assert_eq!(level_from_scores(&[40, 40, 40, 40, 10]), "intermediate");
+        assert_eq!(level_from_scores(&[65, 65]), "advanced");
+        assert_eq!(level_from_scores(&[64, 65]), "intermediate");
+        let a = vec![tans(1, "x", false), tans(2, "", false), tans(3, "y", true)];
+        let p = fallback_topic_plan("Docker", &a);
+        assert_eq!(p.grades.iter().map(|g| g.score).collect::<Vec<_>>(), vec![40, 10, 10]);
+        assert_eq!(p.level, "beginner");
+        assert_eq!(p.modules.len(), 5);
+        assert_eq!(p.modules[0].units.len(), 3);
+        assert_eq!(p.modules[0].name, "Foundations of Docker");
+    }
+
+    #[test]
+    fn topic_plan_parse_and_clamp() {
+        let raw = r#"```json
+{"level":"Intermediate","summary":" Knows basics. ","answers":[{"id":1,"score":140,"verdict":"Great"},{"id":"2","score":"30"}],
+ "modules":[{"name":"M1","known":"85","units":["a","b","c","d","e"]},{"name":" ","known":5},{"name":"M2","known":-4,"units":["x"]},{"name":"M3"}]}
+```"#;
+        let a = vec![tans(1, "good", false), tans(2, "meh", false), tans(3, "", true)];
+        let p = parse_topic_plan(raw, &a).unwrap();
+        assert_eq!(p.level, "intermediate");
+        assert_eq!(p.summary, "Knows basics.");
+        assert_eq!(p.grades[0], TopicGrade { id: 1, score: 100, verdict: "Great".into() });
+        assert_eq!(p.grades[1].score, 30);
+        assert_eq!(p.grades[1].verdict, "Needs review");
+        assert_eq!(p.grades[2].score, 10);
+        assert_eq!(p.modules.len(), 3);
+        assert_eq!(p.modules[0].known, 85);
+        assert_eq!(p.modules[0].units.len(), 4);
+        assert_eq!(p.modules[1].known, 0);
+        assert!(p.modules[2].units.is_empty());
+        assert!(parse_topic_plan(r#"{"modules":[{"name":"only"}]}"#, &a).is_none());
+        assert!(parse_topic_plan("junk", &a).is_none());
+        // bad level -> derived from scores
+        let p = parse_topic_plan(r#"{"level":"god","modules":[{"name":"a"},{"name":"b"}]}"#, &a).unwrap();
+        assert_eq!(p.level, "intermediate");
+    }
+
+    #[test]
+    fn topic_plan_seed_rules_and_evidence() {
+        let mods = vec![
+            PlannedModule { name: "A".into(), known: 90, units: vec!["a1".into()] },
+            PlannedModule { name: "B".into(), known: 0, units: vec!["b1".into()] },
+            PlannedModule { name: "C".into(), known: 30, units: vec![] },
+        ];
+        let seeds = plan_to_seeds(&mods);
+        assert_eq!(seeds[0].diag, Some(90));
+        assert_eq!(seeds[0].units[0].score, Some(59));
+        assert_eq!(seeds[1].diag, Some(10));
+        assert_eq!(seeds[1].units[0].score, Some(10));
+        assert_eq!(seeds[2].diag, Some(30));
+        assert_eq!(crate::db::pick_focus_unit(&seeds), Some("2.1".into()));
+        let plan = TopicPlan { level: "beginner".into(), summary: String::new(), grades: vec![], modules: mods };
+        let ev = plan_evidence("2026-01-01", &plan);
+        assert_eq!(ev[0], "2026-01-01 level check: beginner");
+        assert_eq!(ev.len(), 4);
+    }
+
+    #[test]
+    fn outline_parse_units_everywhere() {
+        let v = json!({"modules":[{"name":"A","units":["1","2","3","4","5"]},{"name":"B","units":["x","y","z"]}]});
+        let all = parse_outline_modules(&v, true).unwrap();
+        assert_eq!(all[0].units.len(), 4);
+        assert_eq!(all[1].units.len(), 3);
+        assert_eq!(all[0].diag, Some(10));
+        let first_only = parse_outline_modules(&v, false).unwrap();
+        assert_eq!(first_only[0].units.len(), 5);
+        assert!(first_only[1].units.is_empty());
+        assert!(parse_outline_modules(&json!({"modules":[{"name":"A"}]}), true).is_none());
     }
 }

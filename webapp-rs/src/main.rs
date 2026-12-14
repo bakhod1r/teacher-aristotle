@@ -2,10 +2,12 @@ mod ai;
 mod db;
 
 use crate::ai::{
-    ChatTurn, DiagAnswer, build_tutor_system_prompt, call_llm, generate_diagnostic_questions, grade_diagnostic, select_weak, topic_exists, generate_course_outline, generate_goal_roadmap,
+    ChatTurn, DiagAnswer, OutlineOpts, build_tutor_system_prompt, call_llm, generate_diagnostic_questions, generate_topic_questions,
+    grade_and_design, grade_diagnostic, norm_stage, plan_evidence, plan_to_seeds, select_weak, stage_label, topic_exists,
+    generate_course_outline, generate_goal_roadmap,
     get_providers_status, is_valid_provider, parse_aristotle_update, refresh_gemini_models,
 };
-use crate::db::{AristotleDB, ModuleSeed};
+use crate::db::{AristotleDB, ModuleSeed, OutlineError, today_iso};
 use axum::{
     Json, Router,
     extract::{Path as AxumPath, Query, Request, State},
@@ -278,12 +280,12 @@ async fn api_create_course(State(st): State<SharedState>, Json(body): Json<Value
         if let Ok(parsed) = serde_json::from_value::<Vec<ModuleSeed>>(mval.clone()) {
             (parsed, "manual".into())
         } else if auto_gen {
-            generate_course_outline(&st.http, &st.db, topic, goal, provider, model).await
+            generate_course_outline(&st.http, &st.db, topic, goal, provider, model, OutlineOpts::default()).await
         } else {
             (vec![], "manual".into())
         }
     } else if auto_gen {
-        generate_course_outline(&st.http, &st.db, topic, goal, provider, model).await
+        generate_course_outline(&st.http, &st.db, topic, goal, provider, model, OutlineOpts::default()).await
     } else {
         (vec![], "manual".into())
     };
@@ -613,12 +615,121 @@ async fn api_diag_start(State(st): State<SharedState>, AxumPath(slug): AxumPath<
         return err_resp(StatusCode::NOT_FOUND, "Course not found");
     };
     let modules = course_modules(&course);
-    if modules.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "This course has no modules to assess");
-    }
     let topic = course["topic"].as_str().unwrap_or("");
+    if modules.is_empty() {
+        let (questions, gen_by) =
+            generate_topic_questions(&st.http, &st.db, topic, course["goal"].as_str().unwrap_or(""), &course_path(&course)).await;
+        return Json(json!({ "mode": "topic", "questions": questions, "generated_by": gen_by })).into_response();
+    }
     let (questions, gen_by) = generate_diagnostic_questions(&st.http, &st.db, topic, &modules).await;
-    Json(json!({ "questions": questions, "generated_by": gen_by })).into_response()
+    Json(json!({ "mode": "modules", "questions": questions, "generated_by": gen_by })).into_response()
+}
+
+/// Ancestor topics joined as "A > B" (empty for a top-level course).
+fn course_path(course: &Value) -> String {
+    course["path"]
+        .as_array()
+        .map(|p| p.iter().filter_map(|n| n["topic"].as_str()).collect::<Vec<_>>().join(" > "))
+        .unwrap_or_default()
+}
+
+fn outline_conflict() -> Response {
+    err_resp(StatusCode::CONFLICT, "This course already has an outline")
+}
+
+fn outline_err(e: OutlineError) -> Response {
+    match e {
+        OutlineError::NotFound => err_resp(StatusCode::NOT_FOUND, "Course not found"),
+        OutlineError::HasOutline => outline_conflict(),
+        OutlineError::Db(m) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, m),
+    }
+}
+
+/// Topic mode of `diagnostic/finish`: one call grades the answers and designs the outline.
+async fn diag_finish_topic(st: &SharedState, slug: &str, course: &Value, mut answers: Vec<DiagAnswer>) -> Response {
+    answers.retain(|a| a.module_no == 0);
+    if answers.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "No answers to grade");
+    }
+    answers.sort_by_key(|a| a.id);
+    let topic = course["topic"].as_str().unwrap_or("");
+    let (plan, gen_by) =
+        grade_and_design(&st.http, &st.db, topic, course["goal"].as_str().unwrap_or(""), &course_path(course), &answers).await;
+    let seeds = plan_to_seeds(&plan.modules);
+    let evidence = plan_evidence(&today_iso(), &plan);
+    if let Err(e) = st.db.add_outline(slug, &seeds, &evidence) {
+        return outline_err(e);
+    }
+    let results: Vec<Value> = answers
+        .iter()
+        .map(|a| {
+            let g = plan.grades.iter().find(|g| g.id == a.id);
+            let score = g.map_or(10, |g| g.score);
+            json!({
+                "module_no": 0,
+                "module": stage_label(&a.stage),
+                "stage": norm_stage(&a.stage),
+                "question": a.question,
+                "score": score,
+                "verdict": g.map_or("", |g| g.verdict.as_str()),
+                "weak": score < ai::DIAG_WEAK_BELOW,
+            })
+        })
+        .collect();
+    let outline: Vec<Value> = plan
+        .modules
+        .iter()
+        .zip(&seeds)
+        .enumerate()
+        .map(|(i, (m, s))| json!({ "no": i + 1, "name": m.name, "known": m.known.clamp(0, 100), "unit_count": s.units.len() }))
+        .collect();
+    Json(json!({
+        "mode": "topic",
+        "level": plan.level,
+        "summary": plan.summary,
+        "results": results,
+        "outline": outline,
+        "created": [],
+        "course": st.db.get_course_detail(slug),
+        "generated_by": gen_by,
+    }))
+    .into_response()
+}
+
+async fn api_course_outline(
+    State(st): State<SharedState>,
+    AxumPath(slug): AxumPath<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let Some(course) = st.db.get_course_detail(&slug) else {
+        return err_resp(StatusCode::NOT_FOUND, "Course not found");
+    };
+    if !course_modules(&course).is_empty() {
+        return outline_conflict();
+    }
+    let level = body
+        .as_ref()
+        .and_then(|b| b.get("level"))
+        .and_then(|v| v.as_str())
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| matches!(l.as_str(), "beginner" | "intermediate" | "advanced"))
+        .unwrap_or_else(|| "beginner".into());
+    let opts = OutlineOpts { level: Some(&level), units_everywhere: true };
+    let (seeds, gen_by) = generate_course_outline(
+        &st.http,
+        &st.db,
+        course["topic"].as_str().unwrap_or(""),
+        course["goal"].as_str().unwrap_or(""),
+        None,
+        None,
+        opts,
+    )
+    .await;
+    let evidence = [format!("{} outline generated ({level})", today_iso())];
+    if let Err(e) = st.db.add_outline(&slug, &seeds, &evidence) {
+        return outline_err(e);
+    }
+    Json(json!({ "course": st.db.get_course_detail(&slug), "generated_by": gen_by })).into_response()
 }
 
 async fn api_diag_finish(
@@ -634,6 +745,13 @@ async fn api_diag_finish(
         _ => return err_resp(StatusCode::BAD_REQUEST, "answers must be a list of answers"),
     };
     let modules = course_modules(&course);
+    if modules.is_empty() {
+        return diag_finish_topic(&st, &slug, &course, answers).await;
+    }
+    // Topic-mode answers (module 0) sent to a course that has gained an outline meanwhile.
+    if !answers.is_empty() && answers.iter().all(|a| a.module_no == 0) {
+        return outline_conflict();
+    }
     let answers: Vec<DiagAnswer> = answers.into_iter().filter(|a| modules.iter().any(|(n, _)| *n == a.module_no)).collect();
     if answers.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "No answers to grade");
@@ -676,6 +794,7 @@ async fn api_diag_finish(
         .map(|g| json!({ "module_no": g.module_no, "module": g.module, "score": g.score, "verdict": g.verdict, "weak": g.score < ai::DIAG_WEAK_BELOW }))
         .collect();
     Json(json!({
+        "mode": "modules",
         "results": results,
         "created": created,
         "course": st.db.get_course_detail(&slug),
@@ -995,6 +1114,7 @@ async fn main() {
         .route("/api/courses/{slug}/chat", post(api_chat).delete(api_clear_chat))
         .route("/api/courses/{slug}/diagnostic/start", post(api_diag_start))
         .route("/api/courses/{slug}/diagnostic/finish", post(api_diag_finish))
+        .route("/api/courses/{slug}/outline", post(api_course_outline))
         .route("/api/courses/{slug}/export.csv", get(api_export_csv))
         .route("/api/activity", get(api_activity))
         .route("/api/onboarding", post(api_onboarding))
