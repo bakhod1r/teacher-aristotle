@@ -18,6 +18,8 @@ pub fn retention(kind: &str) -> usize {
     match kind {
         "auto" => 14,
         "manual" => 10,
+        // Each restore makes one; a generous limit keeps the state from before a series of tries.
+        "pre-restore" => 30,
         _ => 5,
     }
 }
@@ -388,7 +390,7 @@ mod tests {
         let l = list(&bd);
         for kind in KINDS {
             let names: Vec<&str> = l.iter().filter(|v| v["kind"] == kind).map(|v| v["name"].as_str().unwrap()).collect();
-            assert_eq!(names.len(), retention(kind), "{kind}");
+            assert_eq!(names.len(), retention(kind).min(20), "{kind}");
             assert!(names[0].contains("20260120"), "newest kept first");
         }
         assert!(bd.join("notes.txt").exists());

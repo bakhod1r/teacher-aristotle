@@ -42,11 +42,12 @@ cat > "$PLIST" <<PLIST
 PLIST
 
 DOMAIN="gui/$(id -u)"
+# Reload the job so a changed plist (port, paths) takes effect.
 if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
-  launchctl kickstart -k "$DOMAIN/$LABEL"
-else
-  launchctl bootstrap "$DOMAIN" "$PLIST"
+  launchctl bootout "$DOMAIN/$LABEL" || true
+  for _ in $(seq 1 25); do launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || break; sleep 0.2; done
 fi
+launchctl bootstrap "$DOMAIN" "$PLIST"
 
 for _ in $(seq 1 50); do
   curl -fs "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && { echo "Teacher Aristotle is running at http://127.0.0.1:$PORT"; exit 0; }

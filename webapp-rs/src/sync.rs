@@ -77,10 +77,21 @@ pub fn validate_remote(url: &str) -> Result<(), String> {
     Err("Use an https:// URL, git@host:owner/repo, or an absolute path".into())
 }
 
-/// `(owner, repo)` when the URL points at github.com.
+/// `(owner, repo)` when the URL points at github.com (any case, `www.`, explicit port).
 pub fn github_repo(url: &str) -> Option<(String, String)> {
-    let path = url.strip_prefix("https://github.com/").or_else(|| url.strip_prefix("git@github.com:"))?;
-    let path = path.trim_end_matches('/').trim_end_matches(".git");
+    let (host, path) = if let Some(rest) = url.strip_prefix("https://") {
+        rest.split_once('/')?
+    } else {
+        url.strip_prefix("git@")?.split_once(':')?
+    };
+    let host = host.to_ascii_lowercase();
+    let host = host.split(':').next().unwrap_or("");
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    if host != "github.com" {
+        return None;
+    }
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
     let (owner, repo) = path.split_once('/')?;
     if owner.is_empty() || repo.is_empty() || repo.contains('/') {
         return None;
@@ -111,9 +122,12 @@ pub fn redact(text: &str) -> String {
 
 // ---------- Export to files ----------
 
+/// File name of a course: its slug, or `course-<id>` when the slug is unusable. Slugs that look
+/// like that fallback are also replaced, so two courses can never share a file.
 fn file_stem(slug: &str, id: i64) -> String {
     let ok = !slug.is_empty() && slug.chars().count() <= 80 && slug.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_');
-    if ok { slug.to_string() } else { format!("course-{id}") }
+    let looks_like_fallback = slug.strip_prefix("course-").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    if ok && !looks_like_fallback { slug.to_string() } else { format!("course-{id}") }
 }
 
 fn pretty(v: &Value) -> String {
@@ -492,6 +506,13 @@ mod tests {
         assert_eq!(github_repo("https://github.com/a/b.git"), Some(("a".into(), "b".into())));
         assert_eq!(github_repo("git@github.com:a/b"), Some(("a".into(), "b".into())));
         assert_eq!(github_repo("https://gitlab.com/a/b"), None);
+        for u in ["https://www.github.com/a/b", "https://GitHub.com/a/b/", "git@GITHUB.COM:a/b.git", "https://github.com:443/a/b.git"] {
+            assert_eq!(github_repo(u), Some(("a".into(), "b".into())), "{u}");
+        }
+        assert_eq!(file_stem("go-basics", 3), "go-basics");
+        assert_eq!(file_stem("course-12", 5), "course-5");
+        assert_eq!(file_stem(&"x".repeat(81), 12), "course-12");
+        assert_eq!(file_stem("a/b", 7), "course-7");
     }
 
     #[test]

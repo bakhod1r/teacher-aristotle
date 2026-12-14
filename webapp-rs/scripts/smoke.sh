@@ -16,12 +16,19 @@ export HOME="$WORK/home" TEACHER_ARISTOTLE_DIR="$WORK/home/.teacher-aristotle"
 mkdir -p "$HOME"
 unset GEMINI_API_KEY ANTHROPIC_API_KEY GOOGLE_API_KEY || true
 
+# Never talk to something that is already listening there (it could be a real instance).
+if curl -s -o /dev/null -m 2 "$U/api/health"; then
+  echo "port $PORT is already in use; set SMOKE_PORT to a free port"; exit 2
+fi
+
 "$BIN" --host 127.0.0.1 --port "$PORT" --db "$WORK/data/aristotle.db" --no-backup >"$WORK/server.log" 2>&1 &
 PID=$!
 trap 'kill "$PID" 2>/dev/null || true' EXIT
 
 for _ in $(seq 1 50); do curl -fs "$U/api/health" >/dev/null 2>&1 && break; sleep 0.1; done
+kill -0 "$PID" 2>/dev/null || { echo "server exited early"; cat "$WORK/server.log"; exit 1; }
 curl -fs "$U/api/health" >/dev/null || { echo "server did not start"; cat "$WORK/server.log"; exit 1; }
+echo "work dir: $WORK (kept for inspection)"
 
 git init -q --bare -b main "$WORK/remote.git"
 

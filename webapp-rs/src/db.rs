@@ -460,7 +460,9 @@ impl AristotleDB {
              UPDATE units SET score = 0
               WHERE score = 10 AND wrong_count = 0 AND apply_ok = 0 AND offfocus_ok = 0 AND edge_ok = 0 AND teach_ok = 0
                 AND interval_days IS NULL AND due_date IS NULL
-                AND id NOT IN (SELECT unit_id FROM score_events);
+                AND id NOT IN (SELECT unit_id FROM score_events)
+                AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.course_id = units.course_id
+                                 AND e.entry LIKE '%' || units.unit_code || '%');
              UPDATE modules SET diag_score = 0 WHERE diag_score = 10;
              INSERT INTO settings(key, value) VALUES ('migration_zero_start', '1')
                ON CONFLICT(key) DO UPDATE SET value = excluded.value;

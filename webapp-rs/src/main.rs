@@ -35,6 +35,8 @@ struct AppState {
     http: Client,
     /// Held for the whole of a Git sync or restore, so only one runs at a time.
     sync_lock: tokio::sync::Mutex<()>,
+    /// Remote URL last confirmed private, and when (re-checked after 24 hours).
+    sync_private: std::sync::Mutex<Option<(String, std::time::Instant)>>,
 }
 
 type SharedState = Arc<AppState>;
@@ -483,6 +485,13 @@ async fn api_add_term(
     }
 }
 
+/// Current code of the unit with this database id, if it still exists in the course.
+fn unit_code_by_id(course: &Value, unit_id: i64) -> Option<String> {
+    course["modules"].as_array()?.iter().find_map(|m| {
+        m["units"].as_array()?.iter().find(|u| u["id"].as_i64() == Some(unit_id)).and_then(|u| u["unit_code"].as_str().map(str::to_string))
+    })
+}
+
 async fn api_chat(
     State(st): State<SharedState>,
     AxumPath(slug): AxumPath<String>,
@@ -527,10 +536,13 @@ async fn api_chat(
     if let Some(upd) = update_opt {
         // The grade always belongs to the unit in focus when the question was asked; the unit named
         // by the model is used only when the course has no focus unit.
-        let unit_code = course["focus_unit"]
-            .as_str()
-            .or_else(|| upd.get("unit").and_then(|v| v.as_str()));
-        if let (Some(uc), Some(res_str)) = (unit_code, upd.get("result").and_then(|v| v.as_str())) {
+        // The model call can take a while and the outline may have been edited meanwhile, so the code
+        // is looked up again by unit id; if that unit is gone the grade is dropped.
+        let unit_code: Option<String> = match focus_unit_id {
+            Some(id) => st.db.get_course_detail(&slug).and_then(|c| unit_code_by_id(&c, id)),
+            None => upd.get("unit").and_then(|v| v.as_str()).map(str::to_string),
+        };
+        if let (Some(uc), Some(res_str)) = (unit_code.as_deref(), upd.get("result").and_then(|v| v.as_str())) {
             let kind = upd.get("kind").and_then(|v| v.as_str()).unwrap_or("check");
             let note = upd.get("note").and_then(|v| v.as_str()).unwrap_or("AI-graded answer");
             let gap = upd.get("gap").and_then(|v| v.as_str());
@@ -1222,6 +1234,7 @@ async fn main() {
             .build()
             .expect("HTTP client"),
         sync_lock: tokio::sync::Mutex::new(()),
+        sync_private: std::sync::Mutex::new(None),
     });
 
     if cfg.backup {
@@ -1336,11 +1349,28 @@ async fn sync_status_json(st: &SharedState) -> Value {
 }
 
 /// A github.com repository that answers an anonymous API request is public: refuse to push to it.
-async fn remote_is_public(st: &SharedState, remote: &str) -> bool {
-    let Some((owner, repo)) = sync::github_repo(remote) else { return false };
+/// Refuses github.com repositories that are public, or whose visibility cannot be confirmed.
+/// An anonymous API request answers 200 for a public repository and 404 for a private one.
+async fn check_remote_private(st: &SharedState, remote: &str) -> Result<(), String> {
+    let Some((owner, repo)) = sync::github_repo(remote) else { return Ok(()) };
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+    if let Ok(g) = st.sync_private.lock()
+        && matches!(&*g, Some((u, at)) if u == remote && at.elapsed() < DAY)
+    {
+        return Ok(());
+    }
     let url = format!("https://api.github.com/repos/{owner}/{repo}");
     let req = st.http.get(url).header("User-Agent", "teacher-aristotle").timeout(std::time::Duration::from_secs(10));
-    matches!(req.send().await, Ok(r) if r.status().is_success())
+    match req.send().await.map(|r| r.status()) {
+        Ok(StatusCode::NOT_FOUND) => {
+            if let Ok(mut g) = st.sync_private.lock() {
+                *g = Some((remote.to_string(), std::time::Instant::now()));
+            }
+            Ok(())
+        }
+        Ok(s) if s.is_success() => Err("This repository is public. Use a private repository for your learning data.".into()),
+        _ => Err("Could not confirm that the repository is private (GitHub did not answer). Nothing was pushed; try again later.".into()),
+    }
 }
 
 /// One guarded sync run; records the outcome in settings. Err = (status, message).
@@ -1352,10 +1382,9 @@ async fn sync_once(st: &SharedState) -> Result<(), (StatusCode, String)> {
     let Ok(_guard) = st.sync_lock.try_lock() else {
         return Err((StatusCode::CONFLICT, "A sync is already running".into()));
     };
-    let result = if remote_is_public(st, &remote).await {
-        Err("This repository is public. Use a private repository for your learning data.".to_string())
-    } else {
-        sync::run(&st.db, &sync::sync_dir(&st.db.db_path), &remote).await
+    let result = match check_remote_private(st, &remote).await {
+        Err(e) => Err(e),
+        Ok(()) => sync::run(&st.db, &sync::sync_dir(&st.db.db_path), &remote).await,
     };
     let _ = st.db.set_setting("sync_last_at", &db::now_iso());
     match result {
