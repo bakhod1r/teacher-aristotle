@@ -4056,7 +4056,7 @@ html[data-rmargin="5"] { --reading-measure: 100%; }
   #btn-dg-restart { margin-right: 0; }
 }
 
-/* ---------- Stage switching, notifications, resume strip ---------- */
+/* ---------- Stage switching, resume strip ---------- */
 
 .msg-system {
   display: flex;
@@ -4107,9 +4107,6 @@ html[data-rmargin="5"] { --reading-measure: 100%; }
 }
 .tab:focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
 
-.notify-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 10px 0; }
-.notify-row .rs-label { font-size: 13.5px; font-weight: 600; }
-.notify-row .rs-switch:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
 
 .resume-strip {
   margin-bottom: 16px;
@@ -4426,7 +4423,8 @@ html[data-rmargin="5"] { --reading-measure: 100%; }
   #settings-cat-data .data-row-actions .btn { min-height: 44px; }
 }
 @media (max-width: 480px) {
-  .settings-cats { grid-template-columns: repeat(2, 1fr); }
+  .settings-cats { grid-template-columns: repeat(3, 1fr); gap: 4px; }
+  .settings-cat-btn { padding-left: 6px; padding-right: 6px; }
 }
 
 /* ---------- Chat threads (one per unit) ---------- */

@@ -6,7 +6,6 @@ const prefs = (() => {
   const TYPES = {
     theme: "s", read_font: "s", read_size: "n", read_margin: "n", read_bold: "b", bionic: "b",
     focus: "b", sidebar_collapsed: "b", inspector_width: "n", inspector_min: "b", collapsed_courses: "a",
-    notify_enabled: "b", notify_away_minutes: "n",
   };
   const mem = {};
   const pending = {};
@@ -314,152 +313,6 @@ function showToast(msg, isError = false) {
   el.classList.remove("hidden");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add("hidden"), 3600);
-}
-
-// ---------- Notifications ----------
-
-const APP_NAME = "Teacher Aristotle";
-
-const notify = (() => {
-  const supported = () => typeof Notification !== "undefined";
-  const permission = () => (supported() ? Notification.permission : "unsupported");
-  const enabled = () => prefs.get("notify_enabled", false) === true;
-  const awayMinutes = () => {
-    const n = Number(prefs.get("notify_away_minutes", 10));
-    return Number.isFinite(n) && n > 0 ? n : 0;
-  };
-  const away = { hiddenAt: 0, fired: false, timer: null, poll: null };
-
-  function system(title, body, { tag, onClick } = {}) {
-    try {
-      const n = new Notification(title, { body, tag });
-      n.onclick = () => {
-        window.focus();
-        n.close();
-        if (onClick) onClick();
-      };
-      return true;
-    } catch {
-      return false; // some browsers refuse the constructor (e.g. Android Chrome)
-    }
-  }
-
-  // System notification only while the page is hidden; otherwise an in-app toast.
-  function send(title, body, opts = {}) {
-    if (enabled() && permission() === "granted" && document.hidden && system(title, body, opts)) return;
-    showToast(title === APP_NAME ? body : `${title}: ${body}`);
-  }
-
-  async function request() {
-    if (!supported()) return "unsupported";
-    try {
-      return await Notification.requestPermission();
-    } catch {
-      return Notification.permission;
-    }
-  }
-
-  function awayStop() {
-    clearTimeout(away.timer);
-    clearInterval(away.poll);
-    away.timer = away.poll = null;
-  }
-
-  function awayMessage() {
-    if (state.pomoRunning) return null; // probably working: stay quiet
-    const modalOpen = !$("modal-diagnostic").classList.contains("hidden");
-    let slug = "";
-    let progress = null;
-    if (modalOpen && dg.phase === "questions" && dg.questions.length) {
-      slug = dg.slug;
-      progress = { answered: dgAnsweredCount(), total: dg.questions.length };
-    } else if (state.currentCourse?.diag_progress) {
-      slug = state.currentCourse.slug;
-      progress = state.currentCourse.diag_progress;
-    }
-    if (progress) {
-      const total = Number(progress.total) || 0;
-      const answered = Math.min(Number(progress.answered) || 0, total);
-      return {
-        body: `Level check paused — ${answered} of ${total} answered, ${total - answered} left`,
-        tag: `away-${slug}`,
-        onClick: async () => {
-          if (state.currentCourse?.slug !== slug) await openCourse(slug);
-          if (state.currentCourse?.slug === slug) openDiagnostic(slug, state.currentCourse.topic);
-        },
-      };
-    }
-    const c = state.currentCourse;
-    if (c?.pending_question) {
-      return { body: `${c.topic}: a question is waiting for your answer`, tag: `away-${c.slug}`, onClick: () => openCourse(c.slug) };
-    }
-    return null;
-  }
-
-  // Timestamp based, so a throttled background tab still fires on the next poll.
-  function awayCheck() {
-    if (!document.hidden) return awayStop();
-    const ms = awayMinutes() * 60000;
-    if (away.fired || !ms || Date.now() - away.hiddenAt < ms - 500) return;
-    away.fired = true; // one reminder per absence
-    awayStop();
-    const m = awayMessage();
-    if (m) send(APP_NAME, m.body, { tag: m.tag, onClick: m.onClick });
-  }
-
-  function onVisibility() {
-    awayStop();
-    if (!document.hidden) return;
-    if (!enabled() || permission() !== "granted" || !awayMinutes()) return;
-    away.hiddenAt = Date.now();
-    away.fired = false;
-    away.poll = setInterval(awayCheck, 30000);
-    away.timer = setTimeout(awayCheck, awayMinutes() * 60000);
-  }
-
-  return { supported, permission, enabled, request, send, system, onVisibility };
-})();
-
-function syncNotifySettings() {
-  const on = notify.enabled();
-  $("notify-toggle")?.setAttribute("aria-checked", on ? "true" : "false");
-  const sel = $("notify-away-select");
-  if (sel) {
-    sel.value = String(prefs.get("notify_away_minutes", 10));
-    sel.disabled = !on;
-  }
-  const perm = notify.permission();
-  const labels = { granted: "allowed", denied: "blocked", default: "not asked yet", unsupported: "not supported here" };
-  const st = $("notify-permission");
-  if (st) st.textContent = `Browser permission: ${labels[perm] || perm}`;
-  const test = $("btn-notify-test");
-  if (test) test.disabled = !on || perm !== "granted";
-}
-
-function showNotifyHelp(msg) {
-  const el = $("notify-help");
-  if (!el) return;
-  el.textContent = msg || "";
-  el.classList.toggle("hidden", !msg);
-}
-
-async function setNotifyEnabled(on) {
-  showNotifyHelp("");
-  if (on) {
-    const perm = await notify.request();
-    if (perm !== "granted") {
-      prefs.set("notify_enabled", false);
-      syncNotifySettings();
-      showNotifyHelp(
-        perm === "unsupported"
-          ? "This browser does not support desktop notifications."
-          : "Notifications are blocked in the browser. Allow them for this site in the browser's site settings, then turn this on again."
-      );
-      return;
-    }
-  }
-  prefs.set("notify_enabled", on);
-  syncNotifySettings();
 }
 
 async function api(path, options = {}) {
@@ -2133,7 +1986,7 @@ async function completePomodoroSession() {
     });
     renderPomodoroStats(res.pomodoro);
     loadActivity();
-    notify.send("Focus session finished", `Session complete! +${state.pomoDurationMin} min logged to SQLite`, { tag: "pomodoro" });
+    showToast(`Session complete! +${state.pomoDurationMin} min logged to SQLite`);
   } catch (err) {
     showToast(err.message, true);
   }
@@ -2293,9 +2146,6 @@ async function sendChatMessage(text) {
     }
     loadDashboard().catch(() => {});
     if (adv) announceAdvance(slug, res.course?.topic || c.topic, adv);
-    else if (document.hidden) {
-      notify.send(APP_NAME, `${res.course?.topic || c.topic}: your tutor replied`, { tag: `reply-${slug}`, onClick: () => openCourse(slug) });
-    }
     return true;
   } catch (err) {
     state.chatPending.delete(slug);
@@ -2511,10 +2361,10 @@ function noteAdvance(slug, adv) {
   if (adv.to) state.mapFlash = { slug, unit: adv.to };
 }
 
-// After the re-render: dot, notification, automatic module split.
+// After the re-render: dot, toast, automatic module split.
 function announceAdvance(slug, topic, adv) {
   markMapDot(slug);
-  notify.send(topic, advanceLines(adv).join(" "), { tag: `advance-${slug}`, onClick: () => openCourse(slug) });
+  showToast(advanceLines(adv).join(" "));
   if (adv.split_module && !adv.course_done) {
     splitModule(slug, Number(adv.split_module), { focus: true, name: adv.split_module_name || "" });
   }
@@ -2544,7 +2394,7 @@ async function splitModule(slug, moduleNo, { focus = false, name = "" } = {}) {
       renderCourseStudio();
       if (focus) markMapDot(slug);
     }
-    if (focus) notify.send(updated.topic || modName, text, { tag: `split-${slug}-${moduleNo}`, onClick: () => openCourse(slug) });
+    if (focus) showToast(text);
     else showToast(`Module ${moduleNo} split into units`);
   } catch (err) {
     state.splitBusy.delete(key);
@@ -4268,18 +4118,6 @@ function bindEvents() {
     if (document.visibilityState === "visible") {
       tickPomodoro();
     }
-    notify.onVisibility();
-  });
-
-  // Notification settings
-  $("notify-toggle")?.addEventListener("click", () => setNotifyEnabled(!notify.enabled()));
-  $("notify-away-select")?.addEventListener("change", (e) => {
-    prefs.set("notify_away_minutes", Number(e.target.value) || 0);
-  });
-  $("btn-notify-test")?.addEventListener("click", () => {
-    if (!notify.system(APP_NAME, "Notifications are working.", { tag: "test" })) {
-      showToast("Could not show a system notification", true);
-    }
   });
 
   bindCourseEdit();
@@ -4654,7 +4492,6 @@ async function init() {
       setBionicMode(prefs.get("bionic", false) === true);
       setFocusMode(prefs.get("focus", false) === true);
       applyInspectorPrefs();
-      syncNotifySettings();
       state.collapsedCourses = loadCollapsedCourses();
     });
   reapplyAllPrefs = applyAllPrefs;

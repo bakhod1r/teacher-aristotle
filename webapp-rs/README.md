@@ -13,7 +13,6 @@ Features:
 - Per-task model selection: separate provider and model for tutor chat, planning and everything else.
 - Placement check, edit-course dialog, themes and reading modes.
 - Backups, restore and JSON export from Settings -> Data.
-- Optional desktop notifications.
 
 The full list is in [../FEATURES.md](../FEATURES.md).
 
@@ -231,8 +230,6 @@ Note that the legacy JSON import still scans `~/.teacher-aristotle/*.json` (read
 **Claude CLI not found.** The error is "Claude CLI is not installed on this machine." The app looks for `claude` on `PATH`, then `/opt/homebrew/bin/claude`. Under launchd, add its directory to the plist `PATH`. Also make sure `claude` is logged in when run from a normal terminal.
 
 **Provider not configured.** Errors read "GEMINI_API_KEY not found" or "ANTHROPIC_API_KEY not found". Set the key in Settings, in an environment variable, or in a `.env` file (see lookup order above). Settings shows the source the app found. If the failing task uses a per-task override, check Settings -> AI for that role.
-
-**Notifications blocked.** Notifications use the browser's permission for the site. If the browser has blocked them, allow notifications for `127.0.0.1:3847` in its site settings, then turn them on again in Settings -> Notifications. Page address matters: permission granted for `localhost` does not carry over to `127.0.0.1`.
 
 **403 "Forbidden host" or "Cross-origin requests are not allowed".** You opened the UI through a hostname the guard does not accept (a public name, a proxy, or a LAN address while bound to `127.0.0.1`). Use `http://127.0.0.1:<port>`, or bind `0.0.0.0` for LAN use.
 
