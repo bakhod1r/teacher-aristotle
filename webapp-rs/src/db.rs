@@ -193,6 +193,16 @@ pub enum DraftError {
     Db(String),
 }
 
+/// Which chat messages `clear_messages` removes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ClearScope {
+    All,
+    /// One unit's thread (unit DB id).
+    Unit(i64),
+    /// Messages without a live unit (NULL or dangling id).
+    Orphans,
+}
+
 const MAX_TREE_DEPTH: usize = 32;
 
 impl CourseTree {
@@ -253,9 +263,20 @@ impl CourseTree {
                 diag.insert(cid, (count_answered(&av), total as i64, mode));
             }
         }
+        // Last message of each course's current focus-unit thread (no focus unit: the "no live unit" thread).
         let mut last_msg = HashMap::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT course_id, role, created_at FROM messages WHERE id IN (SELECT MAX(id) FROM messages GROUP BY course_id)",
+            r#"WITH f AS (
+                   SELECT c.id AS cid, u.id AS uid FROM courses c
+                   LEFT JOIN units u ON u.course_id = c.id AND u.unit_code = c.focus_unit
+               )
+               SELECT m.course_id, m.role, m.created_at FROM messages m JOIN f ON f.cid = m.course_id
+               WHERE m.id = (
+                   SELECT MAX(m2.id) FROM messages m2
+                   WHERE m2.course_id = m.course_id
+                     AND ((f.uid IS NOT NULL AND m2.unit_id = f.uid)
+                       OR (f.uid IS NULL AND (m2.unit_id IS NULL OR m2.unit_id NOT IN (SELECT id FROM units))))
+               )"#,
         ) && let Ok(rows) = stmt.query_map([], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
         }) {
@@ -532,7 +553,8 @@ impl AristotleDB {
                 provider TEXT DEFAULT '',
                 model TEXT DEFAULT '',
                 meta_json TEXT DEFAULT '{}',
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                unit_id INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS settings (
@@ -583,6 +605,19 @@ impl AristotleDB {
                 [],
             )
             .map_err(|e| format!("Schema migration error: {e}"))?;
+        }
+
+        // Per-unit chat threads: nullable unit id (units.id), no backfill.
+        let msg_has_unit = conn
+            .prepare("PRAGMA table_info(messages)")
+            .and_then(|mut stmt| {
+                let names: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.flatten().collect();
+                Ok(names.iter().any(|n| n == "unit_id"))
+            })
+            .unwrap_or(false);
+        if !msg_has_unit {
+            conn.execute("ALTER TABLE messages ADD COLUMN unit_id INTEGER", [])
+                .map_err(|e| format!("Schema migration error: {e}"))?;
         }
 
         // Legacy columns that were removed from the schema. Dropping them is destructive, so a
@@ -1228,6 +1263,14 @@ impl AristotleDB {
                 }
             }
 
+        // Thread sizes per live unit (one query, no N+1).
+        let mut thread_sizes: HashMap<i64, i64> = HashMap::new();
+        if let Ok(mut stmt) = conn
+            .prepare("SELECT unit_id, COUNT(*) FROM messages WHERE course_id = ?1 AND unit_id IS NOT NULL GROUP BY unit_id")
+            && let Ok(rows) = stmt.query_map(params![cid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+                thread_sizes.extend(rows.flatten());
+            }
+
         // Units
         let mut units_by_mod: HashMap<i64, Vec<Value>> = HashMap::new();
         let mut due_units = Vec::new();
@@ -1253,12 +1296,14 @@ impl AristotleDB {
                 let held = if score >= lim && lim < 100 { held_label(lim) } else { None };
                 let is_due = due.as_deref().map(|d| d <= t_iso.as_str()).unwrap_or(false);
                 let (lvl, lbl) = level_label(Some(score as f64));
+                let uid: i64 = r.get(0)?;
                 Ok((
                     mid,
                     is_due,
                     score,
                     json!({
-                        "id": r.get::<_, i64>(0)?,
+                        "id": uid,
+                        "message_count": thread_sizes.get(&uid).copied().unwrap_or(0),
                         "module_id": mid,
                         "unit_code": ucode,
                         "name": r.get::<_, String>(3)?,
@@ -1354,7 +1399,9 @@ impl AristotleDB {
         };
         if with_messages
             && let Ok(mut stmt) = conn.prepare(
-                "SELECT id, role, content, provider, model, meta_json, created_at FROM messages WHERE course_id = ?1 ORDER BY id ASC",
+                "SELECT m.id, m.role, m.content, m.provider, m.model, m.meta_json, m.created_at, m.unit_id, u.unit_code
+                 FROM messages m LEFT JOIN units u ON u.id = m.unit_id AND u.course_id = m.course_id
+                 WHERE m.course_id = ?1 ORDER BY m.id ASC",
             )
                 && let Ok(rows) = stmt.query_map(params![cid], |r| {
                     Ok(json!({
@@ -1365,6 +1412,8 @@ impl AristotleDB {
                         "model": r.get::<_, String>(4)?,
                         "meta_json": r.get::<_, String>(5)?,
                         "created_at": r.get::<_, String>(6)?,
+                        "unit_id": r.get::<_, Option<i64>>(7)?,
+                        "unit_code": r.get::<_, Option<String>>(8)?,
                     }))
                 }) {
                     messages.extend(rows.flatten());
@@ -1378,6 +1427,13 @@ impl AristotleDB {
                 .flatten()
                 .flatten();
             obj.insert("last_grade_message_id".into(), json!(last_grade));
+            let focus_unit_id = modules
+                .iter()
+                .filter_map(|m| m["units"].as_array())
+                .flatten()
+                .find(|u| u["unit_code"].as_str().is_some() && u["unit_code"].as_str() == obj.get("focus_unit").and_then(Value::as_str))
+                .and_then(|u| u["id"].as_i64());
+            obj.insert("focus_unit_id".into(), json!(focus_unit_id));
             obj.insert("modules".into(), json!(modules));
             obj.insert("gaps".into(), json!(gaps));
             obj.insert("open_gap_count".into(), json!(open_gap_count));
@@ -2314,6 +2370,7 @@ impl AristotleDB {
 
     // ---------- Chat Messages ----------
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_message(
         &self,
         slug: &str,
@@ -2322,6 +2379,7 @@ impl AristotleDB {
         provider: &str,
         model: &str,
         meta: &Value,
+        unit_id: Option<i64>,
     ) -> Result<Value, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let cid: i64 = conn
@@ -2330,12 +2388,15 @@ impl AristotleDB {
         let ts = now_iso();
         let meta_json = serde_json::to_string(meta).unwrap_or_else(|_| "{}".into());
         conn.execute(
-            "INSERT INTO messages(course_id, role, content, provider, model, meta_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![cid, role, content, provider, model, meta_json, ts],
+            "INSERT INTO messages(course_id, role, content, provider, model, meta_json, created_at, unit_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![cid, role, content, provider, model, meta_json, ts, unit_id],
         )
         .map_err(|e| e.to_string())?;
         let id = conn.last_insert_rowid();
         let _ = conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![ts, cid]);
+        let unit_code: Option<String> = unit_id.and_then(|u| {
+            conn.query_row("SELECT unit_code FROM units WHERE id = ?1 AND course_id = ?2", params![u, cid], |r| r.get(0)).ok()
+        });
         Ok(json!({
             "id": id,
             "role": role,
@@ -2344,13 +2405,24 @@ impl AristotleDB {
             "model": model,
             "meta_json": meta_json,
             "created_at": ts,
+            "unit_id": unit_id,
+            "unit_code": unit_code,
         }))
     }
 
-    pub fn clear_messages(&self, slug: &str) -> Result<(), String> {
+    pub fn clear_messages(&self, slug: &str, scope: ClearScope) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         if let Ok(cid) = conn.query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get::<_, i64>(0)) {
-            let _ = conn.execute("DELETE FROM messages WHERE course_id = ?1", params![cid]);
+            let _ = match scope {
+                ClearScope::All => conn.execute("DELETE FROM messages WHERE course_id = ?1", params![cid]),
+                ClearScope::Unit(u) => {
+                    conn.execute("DELETE FROM messages WHERE course_id = ?1 AND unit_id = ?2", params![cid, u])
+                }
+                ClearScope::Orphans => conn.execute(
+                    "DELETE FROM messages WHERE course_id = ?1 AND (unit_id IS NULL OR unit_id NOT IN (SELECT id FROM units WHERE course_id = ?1))",
+                    params![cid],
+                ),
+            };
         }
         Ok(())
     }
@@ -2893,8 +2965,8 @@ mod tests {
     fn test_list_courses_message_count() {
         let db = temp_db();
         let slug = one_unit_course(&db, 50);
-        db.add_message(&slug, "user", "hi", "", "", &json!({})).unwrap();
-        db.add_message(&slug, "assistant", "yo", "p", "m", &json!({})).unwrap();
+        db.add_message(&slug, "user", "hi", "", "", &json!({}), None).unwrap();
+        db.add_message(&slug, "assistant", "yo", "p", "m", &json!({}), None).unwrap();
         let list = db.list_courses();
         assert_eq!(list[0]["message_count"].as_i64().unwrap(), 2);
         assert!(list[0].get("messages").is_none());
@@ -3368,15 +3440,16 @@ mod tests {
         let d = db.get_course_detail(&slug).unwrap();
         assert_eq!(d["pending_question"], false);
         assert!(d["last_message_at"].is_null());
-        db.add_message(&slug, "user", "hi", "", "", &json!({})).unwrap();
-        let m = db.add_message(&slug, "assistant", "q?", "", "", &json!({})).unwrap();
+        let fu = d["focus_unit_id"].as_i64();
+        db.add_message(&slug, "user", "hi", "", "", &json!({}), fu).unwrap();
+        let m = db.add_message(&slug, "assistant", "q?", "", "", &json!({}), fu).unwrap();
         let d = db.get_course_detail(&slug).unwrap();
         assert_eq!(d["pending_question"], true);
         assert_eq!(d["last_message_at"], m["created_at"]);
         let l = db.list_courses();
         assert_eq!(l[0]["pending_question"], true);
         assert_eq!(l[0]["last_message_at"], m["created_at"]);
-        db.add_message(&slug, "user", "a", "", "", &json!({})).unwrap();
+        db.add_message(&slug, "user", "a", "", "", &json!({}), fu).unwrap();
         assert_eq!(db.list_courses()[0]["pending_question"], false);
     }
 
@@ -3662,7 +3735,7 @@ mod tests {
         let db = temp_db();
         let slug = one_unit_course(&db, 50);
         let r = db.record_answer(&slug, "1.1", "correct", "check", "", None, None).unwrap();
-        let m = db.add_message(&slug, "assistant", "x", "", "", &json!({"score": {"unit": "1.1"}, "advance": {"to": "1.2"}})).unwrap();
+        let m = db.add_message(&slug, "assistant", "x", "", "", &json!({"score": {"unit": "1.1"}, "advance": {"to": "1.2"}}), None).unwrap();
         db.set_event_message(r["event_id"].as_i64().unwrap(), m["id"].as_i64().unwrap()).unwrap();
         let snap = unit_row(&db, &slug, "1.1");
         assert!(matches!(db.undo_last_grade(&slug, Some(999)), Err(UndoError::Mismatch)));
@@ -3718,5 +3791,120 @@ mod tests {
         let db = temp_db();
         let mode = fs::metadata(&db.db_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    // ---------- per-unit chat threads ----------
+
+    fn uid(d: &Value, code: &str) -> i64 {
+        d["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["units"].as_array().unwrap().clone())
+            .find(|u| u["unit_code"] == code)
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    }
+
+    fn say(db: &AristotleDB, slug: &str, role: &str, text: &str, unit: Option<i64>) -> Value {
+        db.add_message(slug, role, text, "", "", &json!({}), unit).unwrap()
+    }
+
+    #[test]
+    fn migration_adds_unit_id_and_keeps_rows() {
+        let db = temp_db();
+        let slug = adv_course(&db, &[("A", &[10])]);
+        say(&db, &slug, "user", "old", None);
+        db.conn.lock().unwrap().execute("ALTER TABLE messages DROP COLUMN unit_id", []).unwrap();
+        let db2 = AristotleDB::open(Some(db.db_path.clone())).unwrap();
+        let db3 = AristotleDB::open(Some(db.db_path.clone())).unwrap(); // idempotent
+        drop(db3);
+        let d = db2.get_course_detail(&slug).unwrap();
+        let m = d["messages"].as_array().unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0]["content"], "old");
+        assert!(m[0]["unit_id"].is_null() && m[0]["unit_code"].is_null());
+    }
+
+    #[test]
+    fn detail_thread_fields_and_clear_scopes() {
+        let db = temp_db();
+        let slug = adv_course(&db, &[("A", &[10, 10]), ("B", &[10])]);
+        let d = db.get_course_detail(&slug).unwrap();
+        let (u1, u2) = (uid(&d, "1.1"), uid(&d, "1.2"));
+        assert_eq!(d["focus_unit_id"], u1);
+        say(&db, &slug, "user", "a", Some(u1));
+        say(&db, &slug, "assistant", "b", Some(u1));
+        say(&db, &slug, "user", "c", Some(u2));
+        say(&db, &slug, "user", "orphan", None);
+        let d = db.get_course_detail(&slug).unwrap();
+        let m = d["messages"].as_array().unwrap();
+        assert_eq!((m[0]["unit_id"].as_i64(), m[0]["unit_code"].as_str()), (Some(u1), Some("1.1")));
+        assert_eq!(m[2]["unit_code"], "1.2");
+        assert!(m[3]["unit_id"].is_null());
+        let counts: Vec<i64> = d["modules"].as_array().unwrap().iter().flat_map(|m| m["units"].as_array().unwrap().clone()).map(|u| u["message_count"].as_i64().unwrap()).collect();
+        assert_eq!(counts, vec![2, 1, 0]);
+
+        db.clear_messages(&slug, ClearScope::Unit(u1)).unwrap();
+        let d = db.get_course_detail(&slug).unwrap();
+        assert_eq!(d["messages"].as_array().unwrap().len(), 2);
+        db.clear_messages(&slug, ClearScope::Orphans).unwrap();
+        let d = db.get_course_detail(&slug).unwrap();
+        assert_eq!(d["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(d["messages"][0]["content"], "c");
+        db.clear_messages(&slug, ClearScope::All).unwrap();
+        assert!(db.get_course_detail(&slug).unwrap()["messages"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn edit_renumber_keeps_threads_and_deleted_unit_is_orphan() {
+        let db = temp_db();
+        let (slug, d) = edit_course_fixture(&db);
+        let (m1, m2, a, b, c) = ids(&d);
+        say(&db, &slug, "user", "on b", Some(b));
+        say(&db, &slug, "user", "on c", Some(c));
+        // swap units a and b; drop c
+        db.edit_course(
+            &slug,
+            &json!({"modules": [
+                {"id": m1, "name": "A", "units": [{"id": b, "name": "b"}, {"id": a, "name": "a"}]},
+                {"id": m2, "name": "B", "units": []}
+            ]}),
+        )
+        .unwrap();
+        let d = db.get_course_detail(&slug).unwrap();
+        let m = d["messages"].as_array().unwrap();
+        assert_eq!(m[0]["unit_code"], "1.1"); // b is now 1.1
+        assert_eq!(m[0]["unit_id"], b);
+        assert!(m[1]["unit_code"].is_null()); // c deleted: dangling id
+        assert_eq!(m[1]["unit_id"], c);
+    }
+
+    #[test]
+    fn pending_question_follows_focus_thread() {
+        let db = temp_db();
+        let slug = adv_course(&db, &[("A", &[10, 10])]);
+        let d = db.get_course_detail(&slug).unwrap();
+        let (u1, u2) = (uid(&d, "1.1"), uid(&d, "1.2"));
+        say(&db, &slug, "assistant", "q1?", Some(u1));
+        assert_eq!(db.get_course_detail(&slug).unwrap()["pending_question"], true);
+        say(&db, &slug, "user", "other", Some(u2));
+        // focus is 1.1: its thread still ends with the assistant, though the newest course message is a user one
+        assert_eq!(db.get_course_detail(&slug).unwrap()["pending_question"], true);
+        assert_eq!(db.list_courses()[0]["pending_question"], true);
+        db.set_focus(&slug, "1.2").unwrap();
+        assert_eq!(db.get_course_detail(&slug).unwrap()["pending_question"], false);
+        assert_eq!(db.list_courses()[0]["pending_question"], false);
+    }
+
+    #[test]
+    fn export_includes_unit_id() {
+        let db = temp_db();
+        let slug = adv_course(&db, &[("A", &[10])]);
+        let u = uid(&db.get_course_detail(&slug).unwrap(), "1.1");
+        say(&db, &slug, "user", "x", Some(u));
+        let ex = crate::backup::export_all(&db).unwrap();
+        assert_eq!(ex["courses"][0]["messages"][0]["unit_id"], u);
     }
 }

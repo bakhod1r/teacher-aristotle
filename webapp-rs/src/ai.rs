@@ -319,6 +319,7 @@ async fn call_gemini(
     token: &str,
     model: &str,
     json_mode: bool,
+    max_output_tokens: Option<u32>,
 ) -> Result<String, String> {
     let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
     let mut contents: Vec<Value> = messages
@@ -332,7 +333,7 @@ async fn call_gemini(
         contents.push(json!({ "role": "user", "parts": [{ "text": "Start the lesson." }] }));
     }
 
-    let mut gen_cfg = json!({ "temperature": 0.45, "maxOutputTokens": 2048 });
+    let mut gen_cfg = json!({ "temperature": 0.45, "maxOutputTokens": max_output_tokens.unwrap_or(2048) });
     if json_mode {
         gen_cfg["responseMimeType"] = json!("application/json");
     }
@@ -376,6 +377,7 @@ async fn call_claude_api(
     messages: &[ChatTurn],
     token: &str,
     model: &str,
+    max_output_tokens: Option<u32>,
 ) -> Result<String, String> {
     let mut formatted: Vec<Value> = messages
         .iter()
@@ -387,7 +389,7 @@ async fn call_claude_api(
     }
     let payload = json!({
         "model": model,
-        "max_tokens": 2048,
+        "max_tokens": max_output_tokens.unwrap_or(2048),
         "system": system_prompt,
         "messages": formatted,
     });
@@ -497,6 +499,7 @@ pub async fn call_llm(
     model: Option<&str>,
     json_mode: bool,
     role: &str,
+    max_output_tokens: Option<u32>,
 ) -> Result<(String, String, String), String> {
     let status = get_providers_status(db);
     let role_provider = status["roles"][role]["provider"].as_str().unwrap_or("gemini");
@@ -515,7 +518,7 @@ pub async fn call_llm(
             if tok.is_empty() {
                 return Err("GEMINI_API_KEY not found. Add it in Settings or set GEMINI_API_KEY in .env.".into());
             }
-            let text = call_gemini(http, system_prompt, messages, &tok, m, json_mode).await?;
+            let text = call_gemini(http, system_prompt, messages, &tok, m, json_mode, max_output_tokens).await?;
             Ok((text, "gemini".into(), m.to_string()))
         }
         "claude-cli" => {
@@ -528,24 +531,102 @@ pub async fn call_llm(
             if tok.is_empty() {
                 return Err("ANTHROPIC_API_KEY not found. Add it in Settings or set ANTHROPIC_API_KEY in .env.".into());
             }
-            let text = call_claude_api(http, system_prompt, messages, &tok, m).await?;
+            let text = call_claude_api(http, system_prompt, messages, &tok, m, max_output_tokens).await?;
             Ok((text, "claude-api".into(), m.to_string()))
         }
         other => Err(format!("Unknown provider: {other}")),
     }
 }
 
+/// Compact tutor prompt: full unit listing only for the focus module, focus-unit gaps only.
 pub fn build_tutor_system_prompt(course: &Value) -> String {
+    tutor_prompt(course, true)
+}
+
+/// The pre-compaction prompt (full skill map, all gaps, 12 terms, no brevity rule). Kept for size comparisons.
+#[cfg(test)]
+pub fn build_tutor_system_prompt_full(course: &Value) -> String {
+    tutor_prompt(course, false)
+}
+
+/// Messages of the thread that belongs to `focus_unit_id` (NULL focus: messages without a live unit),
+/// last 6, all but the newest 2 cut to 500 chars. `messages` are course-detail message objects.
+pub fn build_thread_history(messages: &[Value], focus_unit_id: Option<i64>) -> Vec<ChatTurn> {
+    let thread: Vec<&Value> = messages
+        .iter()
+        .filter(|m| match focus_unit_id {
+            Some(id) => m["unit_id"].as_i64() == Some(id) && m["unit_code"].as_str().is_some(),
+            None => m["unit_code"].is_null(),
+        })
+        .collect();
+    let start = thread.len().saturating_sub(6);
+    let tail = &thread[start..];
+    let n = tail.len();
+    tail.iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            let role = m["role"].as_str().filter(|r| *r == "user" || *r == "assistant")?;
+            let c = m["content"].as_str()?;
+            let content = if i + 2 < n && c.chars().count() > 500 {
+                format!("{}…", truncate_chars(c, 500))
+            } else {
+                c.to_string()
+            };
+            Some(ChatTurn { role: role.into(), content })
+        })
+        .collect()
+}
+
+/// One-line chat measurement (system prompt size, history size, reply size).
+pub fn chat_stats_line(
+    slug: &str,
+    unit: Option<&str>,
+    system_prompt: &str,
+    history: &[ChatTurn],
+    reply: &str,
+    provider: &str,
+    model: &str,
+) -> String {
+    format!(
+        "[chat] slug={slug} unit={} system_chars={} history_msgs={} history_chars={} reply_chars={} provider={provider} model={model}",
+        unit.unwrap_or("-"),
+        system_prompt.chars().count(),
+        history.len(),
+        history.iter().map(|t| t.content.chars().count()).sum::<usize>(),
+        reply.chars().count(),
+    )
+}
+
+fn tutor_prompt(course: &Value, compact: bool) -> String {
+    let focus_code = course["focus_unit"].as_str();
+    let target = course["target"].as_i64().unwrap_or(80);
+    let focus_module_no = focus_code.and_then(|fc| {
+        course["modules"].as_array()?.iter().find_map(|m| {
+            m["units"]
+                .as_array()?
+                .iter()
+                .any(|u| u["unit_code"].as_str() == Some(fc))
+                .then(|| m["no"].as_i64())
+                .flatten()
+        })
+    });
+    let compact_map = compact && focus_module_no.is_some();
     let mut mod_lines = Vec::new();
     if let Some(mods) = course["modules"].as_array() {
         for m in mods {
             let ms = m["score"].as_i64().map(|s| format!("{s}%")).unwrap_or_else(|| "?".into());
-            mod_lines.push(format!(
-                "- Module {}: {} [{}]",
-                m["no"].as_i64().unwrap_or(1),
-                m["name"].as_str().unwrap_or(""),
-                ms
-            ));
+            let no = m["no"].as_i64().unwrap_or(1);
+            if compact_map && m["no"].as_i64() != focus_module_no {
+                let units = m["units"].as_array().map_or(&[][..], Vec::as_slice);
+                let mastered = units.iter().filter(|u| u["score"].as_i64().unwrap_or(0) >= target).count();
+                mod_lines.push(format!(
+                    "{no}. {} — {ms}, {} units, {mastered} mastered",
+                    m["name"].as_str().unwrap_or(""),
+                    units.len()
+                ));
+                continue;
+            }
+            mod_lines.push(format!("- Module {no}: {} [{ms}]", m["name"].as_str().unwrap_or("")));
             if let Some(units) = m["units"].as_array() {
                 for u in units {
                     let mut flags = Vec::new();
@@ -577,23 +658,42 @@ pub fn build_tutor_system_prompt(course: &Value) -> String {
     }
 
     let mut gap_lines = Vec::new();
+    let mut other_units: Vec<&str> = Vec::new();
+    let mut other_count = 0usize;
     if let Some(gaps) = course["gaps"].as_array() {
         for g in gaps {
-            if g["status"].as_str() == Some("open") {
-                gap_lines.push(format!(
-                    "- Gap #{} (unit {}, {}/2): {}",
-                    g["id"].as_i64().unwrap_or(0),
-                    g["unit_code"].as_str().unwrap_or(""),
-                    g["hits"].as_i64().unwrap_or(0),
-                    g["text"].as_str().unwrap_or("")
-                ));
+            if g["status"].as_str() != Some("open") {
+                continue;
             }
+            let gcode = g["unit_code"].as_str().unwrap_or("");
+            if compact && focus_code.is_some() && Some(gcode) != focus_code {
+                other_count += 1;
+                if !other_units.contains(&gcode) {
+                    other_units.push(gcode);
+                }
+                continue;
+            }
+            gap_lines.push(format!(
+                "- Gap #{} (unit {}, {}/2): {}",
+                g["id"].as_i64().unwrap_or(0),
+                gcode,
+                g["hits"].as_i64().unwrap_or(0),
+                g["text"].as_str().unwrap_or("")
+            ));
         }
+    }
+    if other_count > 0 {
+        other_units.sort_by_key(|c| {
+            let (a, b) = c.split_once('.').unwrap_or((c, "0"));
+            (a.parse::<i64>().unwrap_or(0), b.parse::<i64>().unwrap_or(0))
+        });
+        other_units.truncate(8);
+        gap_lines.push(format!("Other open gaps: {other_count} in units {}", other_units.join(", ")));
     }
 
     let mut term_lines = Vec::new();
     if let Some(terms) = course["terms"].as_array() {
-        let start = terms.len().saturating_sub(12);
+        let start = terms.len().saturating_sub(if compact { 8 } else { 12 });
         for t in &terms[start..] {
             term_lines.push(format!(
                 "- {}: {}",
@@ -602,6 +702,11 @@ pub fn build_tutor_system_prompt(course: &Value) -> String {
             ));
         }
     }
+    let brevity = if compact {
+        "\n5. BREVITY: keep explanations under about 120 words unless the student asks for more depth; ask one question per turn."
+    } else {
+        ""
+    };
 
     let part_of = match course["path"].as_array() {
         Some(p) if !p.is_empty() => format!(
@@ -646,7 +751,7 @@ TEACHING RULES:
    Valid kinds: "check", "apply", "lab", "surprise", "review", "edge", "teachback".
    Include "result" ONLY when the student's last message was an answer to a question you asked. If the student asked a question, requested an explanation, or just said "continue", do NOT include "result" (terms alone are fine); omit the tag entirely when nothing was graded and no new term was introduced.
    Optional "gap_id": an integer. When the student's answer addresses one of the open gaps listed above (Gap #<id>), set "gap_id" to that id: a correct answer counts toward closing it (2 in a row), a wrong or partial answer resets it. For a wrong/partial answer that reveals a NEW misunderstanding, put a short description in "gap" instead (and leave "gap_id" null).
-4. FOCUS MOVES AUTOMATICALLY: the app moves the Current Focus Unit to the next unit once a unit is mastered. When the Current Focus Unit differs from the unit discussed in the previous turns, open the new unit with a two-to-three sentence concept and one question, and never announce scores yourself.
+4. FOCUS MOVES AUTOMATICALLY: the app moves the Current Focus Unit to the next unit once a unit is mastered. When the Current Focus Unit differs from the unit discussed in the previous turns, open the new unit with a two-to-three sentence concept and one question, and never announce scores yourself.{}
 "#,
         course["topic"].as_str().unwrap_or(""),
         course["goal"].as_str().filter(|s| !s.is_empty()).unwrap_or("Mastery"),
@@ -658,6 +763,7 @@ TEACHING RULES:
         if mod_lines.is_empty() { "(No modules yet)".into() } else { mod_lines.join("\n") },
         if gap_lines.is_empty() { "(None)".into() } else { gap_lines.join("\n") },
         if term_lines.is_empty() { "(None)".into() } else { term_lines.join("\n") },
+        brevity,
     )
 }
 
@@ -797,7 +903,7 @@ Return ONLY valid JSON:
     );
 
     let turns = vec![ChatTurn { role: "user".into(), content: prompt }];
-    if let Ok((raw, prov, used_m)) = call_llm(http, db, "You are a curriculum architect. Output strict JSON only.", &turns, provider, model, true, "plan").await
+    if let Ok((raw, prov, used_m)) = call_llm(http, db, "You are a curriculum architect. Output strict JSON only.", &turns, provider, model, true, "plan", None).await
         && let Some(parsed) = extract_json_block(&raw)
         && let Some(out) = parse_outline_modules(&parsed, opts.units_everywhere)
     {
@@ -850,7 +956,7 @@ Return ONLY valid JSON: {{"units": ["Unit 1", "Unit 2", "Unit 3"]}}"#,
         if other_modules.is_empty() { "(none)".to_string() } else { other_modules.join("; ") },
     );
     let turns = vec![ChatTurn { role: "user".into(), content: prompt }];
-    if let Ok((raw, _, _)) = call_llm(http, db, "You are a curriculum architect. Output strict JSON only.", &turns, None, None, true, "plan").await
+    if let Ok((raw, _, _)) = call_llm(http, db, "You are a curriculum architect. Output strict JSON only.", &turns, None, None, true, "plan", None).await
         && let Some(parsed) = extract_json_block(&raw)
         && let Some(names) = parse_unit_names(&parsed)
     {
@@ -899,7 +1005,7 @@ Return ONLY valid JSON:
     );
 
     let turns = vec![ChatTurn { role: "user".into(), content: prompt }];
-    if let Ok((raw, prov, used_m)) = call_llm(http, db, "You are an expert curriculum designer. Output strict JSON only.", &turns, provider, model, true, "plan").await
+    if let Ok((raw, prov, used_m)) = call_llm(http, db, "You are an expert curriculum designer. Output strict JSON only.", &turns, provider, model, true, "plan", None).await
         && let Some(parsed) = extract_json_block(&raw)
             && let Some(courses) = parsed["courses"].as_array()
                 && !courses.is_empty() {
@@ -1102,7 +1208,7 @@ Return ONLY valid JSON: {{"questions":[{{"module_no":1,"question":"..."}}]}} wit
     );
     let turns = vec![ChatTurn { role: "user".into(), content: prompt }];
     if let Ok((raw, prov, m)) =
-        call_llm(http, db, "You are a placement examiner. Output strict JSON only.", &turns, None, None, true, "plan").await
+        call_llm(http, db, "You are a placement examiner. Output strict JSON only.", &turns, None, None, true, "plan", None).await
         && let Some(qs) = parse_questions(&raw, modules)
     {
         return (qs, format!("ai:{prov}/{m}"));
@@ -1249,7 +1355,7 @@ Return ONLY valid JSON, one entry per assessed module:
     );
     let turns = vec![ChatTurn { role: "user".into(), content: prompt }];
     if let Ok((raw, prov, m)) =
-        call_llm(http, db, "You are a strict placement grader. Output strict JSON only.", &turns, None, None, true, "plan").await
+        call_llm(http, db, "You are a strict placement grader. Output strict JSON only.", &turns, None, None, true, "plan", None).await
         && let Some(g) = parse_grades(&raw, assessed, answers)
     {
         return (g, format!("ai:{prov}/{m}"));
@@ -1348,7 +1454,7 @@ Return ONLY valid JSON: {{"questions":[{{"stage":"basics","question":"..."}}]}} 
     );
     let turns = vec![ChatTurn { role: "user".into(), content: prompt }];
     if let Ok((raw, prov, m)) =
-        call_llm(http, db, "You are a placement examiner. Output strict JSON only.", &turns, None, None, true, "plan").await
+        call_llm(http, db, "You are a placement examiner. Output strict JSON only.", &turns, None, None, true, "plan", None).await
         && let Some(qs) = parse_topic_questions(&raw)
     {
         return (qs, format!("ai:{prov}/{m}"));
@@ -1528,7 +1634,7 @@ Return ONLY valid JSON:
     );
     let turns = vec![ChatTurn { role: "user".into(), content: prompt }];
     if let Ok((raw, prov, m)) =
-        call_llm(http, db, "You are a strict placement grader and curriculum architect. Output strict JSON only.", &turns, None, None, true, "plan").await
+        call_llm(http, db, "You are a strict placement grader and curriculum architect. Output strict JSON only.", &turns, None, None, true, "plan", None).await
         && let Some(plan) = parse_topic_plan(&raw, answers)
     {
         return (plan, format!("ai:{prov}/{m}"));
@@ -1786,5 +1892,82 @@ mod tests {
         assert_eq!(first_only[0].units.len(), 5);
         assert!(first_only[1].units.is_empty());
         assert!(parse_outline_modules(&json!({"modules":[{"name":"A"}]}), true).is_none());
+    }
+
+    fn msg(role: &str, text: &str, unit: Option<i64>) -> Value {
+        json!({"role": role, "content": text, "unit_id": unit, "unit_code": unit.map(|u| format!("1.{u}"))})
+    }
+
+    #[test]
+    fn thread_history_filters_limits_and_truncates() {
+        let long = "x".repeat(900);
+        let mut ms = vec![msg("user", "other unit", Some(2)), msg("user", "no unit", None)];
+        for i in 0..8 {
+            ms.push(msg(if i % 2 == 0 { "user" } else { "assistant" }, &format!("{i}{long}"), Some(1)));
+        }
+        ms.push(msg("assistant", "tail", Some(2)));
+        let h = build_thread_history(&ms, Some(1));
+        assert_eq!(h.len(), 6);
+        assert!(h[0].content.starts_with('2') && h[5].content.starts_with('7'));
+        for t in &h[..4] {
+            assert_eq!(t.content.chars().count(), 501);
+            assert!(t.content.ends_with('…'));
+        }
+        assert_eq!(h[4].content.chars().count(), 901);
+        assert_eq!(h[5].content.chars().count(), 901);
+        // NULL focus: only messages without a live unit
+        let n = build_thread_history(&ms, None);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].content, "no unit");
+        // dangling id (unit_code null) is not part of a unit thread
+        let dang = vec![json!({"role": "user", "content": "d", "unit_id": 9, "unit_code": null})];
+        assert!(build_thread_history(&dang, Some(9)).is_empty());
+        assert_eq!(build_thread_history(&dang, None).len(), 1);
+    }
+
+    fn five_module_course(per_module: i64) -> Value {
+        let mut mods = Vec::new();
+        let mut gaps = Vec::new();
+        for m in 1..=5 {
+            let units: Vec<Value> = (1..=per_module)
+                .map(|u| json!({"unit_code": format!("{m}.{u}"), "name": format!("Unit name number {m}.{u} about things"), "score": 10 * u, "open_gaps": i64::from(u == 2)}))
+                .collect();
+            mods.push(json!({"no": m, "name": format!("Module {m} title"), "score": 25, "units": units}));
+            gaps.push(json!({"id": 100 + m, "unit_code": format!("{m}.2"), "hits": 0, "status": "open", "text": "confuses the general definition with the special case and applies the rule in the wrong direction"}));
+        }
+        let terms: Vec<Value> = (1..=12).map(|i| json!({"term": format!("term{i}"), "meaning": "a plain-language meaning of the term in one sentence"})).collect();
+        json!({"topic": "T", "target": 80, "overall": 25, "tone": "balanced", "focus_unit": "2.2",
+               "modules": mods, "gaps": gaps, "terms": terms, "path": []})
+    }
+
+    #[test]
+    fn compact_prompt_is_shorter_and_keeps_contract() {
+        for n in [4, 6] {
+            let c = five_module_course(n);
+            println!("units/module={n} full={} compact={}", build_tutor_system_prompt_full(&c).chars().count(), build_tutor_system_prompt(&c).chars().count());
+        }
+        let c = five_module_course(8);
+        let full = build_tutor_system_prompt_full(&c);
+        let compact = build_tutor_system_prompt(&c);
+        println!("prompt chars full={} compact={}", full.chars().count(), compact.chars().count());
+        assert!(compact.chars().count() * 100 <= full.chars().count() * 70, "not 30% shorter");
+        assert!(compact.contains("Gap #102")); // gap id of 2.2 (module 2)
+        assert!(compact.contains("Other open gaps: 4 in units 1.2, 3.2, 4.2, 5.2"));
+        assert!(!compact.contains("Gap #101"));
+        assert!(compact.contains("1. Module 1 title — 25%, 8 units, 1 mastered"));
+        assert!(compact.contains("2.2 Unit name") && !compact.contains("1.3 Unit name"));
+        assert!(compact.contains("<aristotle_update>") && compact.contains("\"gap_id\"") && compact.contains("Valid results"));
+        assert!(compact.contains("120 words"));
+        // no focus: full listing kept
+        let mut nf = c.clone();
+        nf["focus_unit"] = Value::Null;
+        assert!(build_tutor_system_prompt(&nf).contains("1.3 Unit name"));
+    }
+
+    #[test]
+    fn chat_stats_line_format() {
+        let h = vec![ChatTurn { role: "user".into(), content: "abc".into() }];
+        let l = chat_stats_line("s", None, "sys", &h, "rr", "gemini", "m");
+        assert_eq!(l, "[chat] slug=s unit=- system_chars=3 history_msgs=1 history_chars=3 reply_chars=2 provider=gemini model=m");
     }
 }

@@ -160,8 +160,10 @@ const state = {
   providers: null,
   currentCourse: null,
   collapsedCourses: loadCollapsedCourses(),
-  chatPending: new Map(), // slug -> user text of the request in flight (one per course)
-  chatDrafts: new Map(), // slug -> unsent text of the chat box
+  chatPending: new Map(), // slug -> { text, unitId, unitCode } of the request in flight (one per course)
+  chatDrafts: new Map(), // `${slug}:${unitId}` -> unsent text of the chat box (one per thread)
+  chatView: new Map(), // slug -> "unit" | "all" (default "unit")
+  viewedUnit: new Map(), // slug -> unit id kept on screen after an automatic advance (absent = follows the focus)
   openSeq: 0, // bumps on every course open; a late response for an older open is dropped
   bionicMode: false,
   focusMode: false,
@@ -179,7 +181,7 @@ const state = {
   outlineBusy: new Set(), // course slugs whose outline is being generated right now
   splitBusy: new Set(), // "slug:moduleNo" whose units are being generated right now
   undoBusy: new Set(), // course slugs with an undo-grade request in flight
-  sysLines: new Map(), // slug -> [{ after, text }] client-only chat lines (not saved by the server)
+  sysLines: new Map(), // slug -> [{ afterId, text }] client-only chat lines (not saved by the server), keyed by message id
   masteredUnits: new Set(), // "slug:unitCode" just mastered in this session
   doneModules: new Set(), // "slug:moduleNo" just completed in this session
   mapFlash: null, // { slug, unit } pending highlight of the new focus unit
@@ -855,7 +857,8 @@ async function openCourse(slug) {
     const course = await api(`/api/courses/${encodeURIComponent(slug)}`);
     if (seq !== state.openSeq) return; // a newer open won; do not paint this course over it
     state.currentCourse = course;
-    restoreChatDraft(slug);
+    state.viewedUnit.delete(slug);
+    restoreChatDraft();
     state.mapDot = false;
     syncMapDot();
     expandCourses(ancestorSlugs(course));
@@ -1596,12 +1599,146 @@ function renderBreadcrumb(c) {
 
 const UNDO_SVG = `<svg class="ico-undo" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg>`;
 
+// ---------- Chat threads (one per unit) ----------
+
+function findUnitById(c, id) {
+  if (id == null) return null;
+  for (const m of c.modules || []) {
+    const u = (m.units || []).find((x) => x.id === id);
+    if (u) return u;
+  }
+  return null;
+}
+
+// Thread key of a message: its unit id, or null when it has no live unit.
+function msgThread(m) {
+  return m.unit_code == null ? null : (m.unit_id ?? null);
+}
+
+function chatViewMode(c) {
+  return state.chatView.get(c.slug) === "all" ? "all" : "unit";
+}
+
+// The unit whose thread is on screen. Follows the focus unless an automatic advance pinned the old one.
+function viewedUnitId(c) {
+  const focus = c.focus_unit_id ?? null;
+  if (state.viewedUnit.has(c.slug)) {
+    const v = state.viewedUnit.get(c.slug);
+    if (v !== focus && findUnitById(c, v)) return v;
+    state.viewedUnit.delete(c.slug);
+  }
+  return focus;
+}
+
+// Viewing an older, mastered unit after an automatic advance: the input would send to the new focus unit.
+function chatAdvanced(c) {
+  return Boolean(c) && chatViewMode(c) === "unit" && viewedUnitId(c) !== (c.focus_unit_id ?? null);
+}
+
+function chatDraftKey(c) {
+  const id = chatViewMode(c) === "all" ? (c.focus_unit_id ?? null) : viewedUnitId(c);
+  return `${c.slug}:${id ?? ""}`;
+}
+
+function unitLabel(u) {
+  return u ? `${u.unit_code} · ${u.name}` : "";
+}
+
+const BUBBLE_SVG = `<svg class="ico-bubble" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>`;
+const TRASH_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>`;
+
+function threadMessages(c) {
+  const msgs = c.messages || [];
+  if (chatViewMode(c) === "all") return msgs;
+  const v = viewedUnitId(c);
+  return msgs.filter((m) => msgThread(m) === v);
+}
+
+function renderThreadHead(c) {
+  const el = $("chat-thread-head");
+  if (!el) return;
+  if (c.is_container || c.needs_outline || !(c.modules || []).length) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+  const mode = chatViewMode(c);
+  const v = viewedUnitId(c);
+  const u = findUnitById(c, v);
+  const count = threadMessages(c).length;
+  const title =
+    mode === "all"
+      ? `<span class="thread-name">All messages</span>`
+      : u
+        ? `<span class="thread-name" title="${escapeHtml(unitLabel(u))}">${escapeHtml(unitLabel(u))}</span><span class="thread-score">${u.score}%</span>`
+        : `<span class="thread-name">Earlier messages</span>`;
+  const tab = (id, label) =>
+    `<button class="thread-tab${mode === id ? " active" : ""}" type="button" role="tab" id="chat-tab-${id}" data-chat-view="${id}" aria-selected="${mode === id}" aria-controls="chat-messages" tabindex="${mode === id ? 0 : -1}">${label}</button>`;
+  const clearLabel = mode === "all" ? "Clear all messages" : "Clear this thread";
+  el.classList.remove("hidden");
+  el.innerHTML = `
+    <div class="thread-title">${title}</div>
+    <div class="thread-controls">
+      <div class="thread-seg" role="tablist" aria-label="Chat view">${tab("unit", "This unit")}${tab("all", "All")}</div>
+      <button class="btn btn-ghost btn-sm thread-clear" type="button" data-clear-thread="${mode}"${count ? "" : " disabled"}>${TRASH_SVG}<span>${clearLabel}</span></button>
+    </div>`;
+}
+
+function goButtonHtml(c) {
+  const u = findUnitById(c, c.focus_unit_id);
+  const code = u ? u.unit_code : c.focus_unit || "";
+  return `<button class="btn btn-primary btn-sm thread-go" type="button" data-focus-unit="${escapeHtml(code)}">Go to ${escapeHtml(u ? unitLabel(u) : code)}</button>`;
+}
+
+function renderChatHint(c) {
+  const el = $("chat-hint");
+  if (!el) return;
+  let html = "";
+  const pend = state.chatPending.get(c.slug);
+  if (c.needs_outline || c.is_container) html = "";
+  else if (pend) html = `<span>Waiting for the tutor's reply in ${escapeHtml(pend.unitCode || "this course")}</span>`;
+  else if (chatAdvanced(c)) {
+    const u = findUnitById(c, c.focus_unit_id);
+    html = `<span>This unit is mastered — go to ${escapeHtml(u ? u.unit_code : c.focus_unit || "the next unit")} to continue</span>${goButtonHtml(c)}`;
+  } else if (chatViewMode(c) === "all" && c.focus_unit) html = `<span>Sending to ${escapeHtml(c.focus_unit)}</span>`;
+  el.innerHTML = html;
+  el.classList.toggle("hidden", !html);
+}
+
+// Draft-safe change of the visible thread: park the text, change, bring back the text of the new thread.
+function switchChatThread(change) {
+  const c = state.currentCourse;
+  if (!c) return;
+  stashChatDraft();
+  change(c);
+  restoreChatDraft(c.slug);
+  renderChatMessages();
+  syncChatLock();
+}
+
+function setChatView(mode, { focus = false } = {}) {
+  const c = state.currentCourse;
+  if (!c) return;
+  switchChatThread(() => {
+    if (mode === "all") state.chatView.set(c.slug, "all");
+    else state.chatView.delete(c.slug);
+  });
+  if (focus) $(`chat-tab-${mode === "all" ? "all" : "unit"}`)?.focus();
+}
+
 function renderChatMessages() {
   const c = state.currentCourse;
   const container = $("chat-messages");
-  const msgs = c.messages || [];
+  const allMsgs = c.messages || [];
+  renderThreadHead(c);
+  renderChatHint(c);
+  const msgs = threadMessages(c);
+  const mode = chatViewMode(c);
+  const viewed = viewedUnitId(c);
+  const pend = state.chatPending.get(c.slug);
+  const pendingHere = Boolean(pend) && (mode === "all" || (pend.unitId ?? null) === viewed);
 
-  if (!msgs.length && c.is_container) {
+  if (!allMsgs.length && c.is_container) {
     container.innerHTML = `
       <div class="msg msg-assistant">
         <div class="msg-meta"><span>Teacher Aristotle</span><span>Ready</span></div>
@@ -1613,7 +1750,7 @@ function renderChatMessages() {
     return;
   }
 
-  if (!msgs.length && c.needs_outline) {
+  if (!allMsgs.length && c.needs_outline) {
     container.innerHTML = `
       <div class="msg msg-assistant">
         <div class="msg-meta"><span>Teacher Aristotle</span><span>Ready</span></div>
@@ -1626,7 +1763,22 @@ function renderChatMessages() {
     return;
   }
 
-  if (!msgs.length && !state.chatPending.has(c.slug)) {
+  const viewedUnit = findUnitById(c, viewed);
+  if (!msgs.length && !pendingHere) {
+    if (viewedUnit) {
+      const elsewhere = allMsgs.length > 0 && mode === "unit";
+      container.innerHTML = `
+      <div class="msg msg-assistant">
+        <div class="msg-meta"><span>Teacher Aristotle</span><span>Ready</span></div>
+        <div class="msg-body">
+          <h2>Start unit ${escapeHtml(viewedUnit.unit_code)} — ${escapeHtml(viewedUnit.name)}</h2>
+          <p>This unit has no conversation yet. Click <strong>Continue Unit</strong> below or type your first message to begin.</p>
+          ${elsewhere ? `<button class="btn btn-ghost btn-sm thread-showall" type="button" data-chat-view="all">Show all messages</button>` : ""}
+        </div>
+      </div>`;
+      container.scrollTop = container.scrollHeight;
+      return;
+    }
     container.innerHTML = `
       <div class="msg msg-assistant">
         <div class="msg-meta"><span>Teacher Aristotle</span><span>Ready</span></div>
@@ -1634,20 +1786,31 @@ function renderChatMessages() {
           <h2>Welcome to ${escapeHtml(c.topic)}</h2>
           <p>Current mastery is <strong>${(c.children || []).length ? rollupOf(c) : c.overall}%</strong> (target ${c.target}%). Focus unit: <code>${escapeHtml(c.focus_unit || "Module 1")}</code>.</p>
           <p>Click <strong>Continue Unit</strong> below or type your first message to begin. Tutor model: <strong>${escapeHtml(describeRole("learn") || "not configured")}</strong>.</p>
+          ${allMsgs.length && mode === "unit" ? `<button class="btn btn-ghost btn-sm thread-showall" type="button" data-chat-view="all">Show all messages</button>` : ""}
         </div>
       </div>`;
     return;
   }
 
   const extra = state.sysLines.get(c.slug) || [];
+  let prevThread = c.focus_unit_id ?? null;
   container.innerHTML = msgs
-    .map((m, i) => {
+    .map((m) => {
+      let divider = "";
+      if (mode === "all") {
+        const t = msgThread(m);
+        if (t !== prevThread) {
+          const du = findUnitById(c, t);
+          divider = `<div class="thread-divider" role="separator"><span>${escapeHtml(du ? unitLabel(du) : "Earlier messages")}</span></div>`;
+        }
+        prevThread = t;
+      }
       const tail = extra
-        .filter((l) => l.after === i + 1)
+        .filter((l) => m.id != null && l.afterId === m.id)
         .map((l) => systemLineHtml(l.text))
         .join("");
       if (m.role === "user") {
-        return `<div class="msg msg-user">${escapeHtml(m.content).replace(/\n/g, "<br/>")}</div>${tail}`;
+        return `${divider}<div class="msg msg-user">${escapeHtml(m.content).replace(/\n/g, "<br/>")}</div>${tail}`;
       }
       let metaObj = {};
       try {
@@ -1663,7 +1826,7 @@ function renderChatMessages() {
            </div>${canUndo ? `<button class="btn btn-ghost btn-sm btn-undo" type="button" data-undo-grade="${m.id}" aria-label="Undo this grade for unit ${escapeHtml(sc.unit)}"${undoBusy ? " disabled" : ""}>${UNDO_SVG}<span>Undo</span></button>` : ""}</div>`
         : "";
       const provLabel = m.provider ? `${m.provider}${m.model ? " · " + m.model : ""}` : "Teacher Aristotle";
-      return `
+      return `${divider}
         <div class="msg msg-assistant">
           <div class="msg-meta"><span>Teacher Aristotle</span><span>${escapeHtml(provLabel)}</span></div>
           <div class="msg-body">${renderMarkdown(m.content)}</div>
@@ -1672,15 +1835,16 @@ function renderChatMessages() {
     })
     .join("");
 
-  if (state.chatPending.has(c.slug)) {
+  if (pendingHere) {
     container.innerHTML += `
-      <div class="msg msg-user">${escapeHtml(state.chatPending.get(c.slug)).replace(/\n/g, "<br/>")}</div>
+      <div class="msg msg-user">${escapeHtml(pend.text).replace(/\n/g, "<br/>")}</div>
       <div class="typing-indicator" aria-label="Tutor is thinking">
         <span class="typing-dot"></span>
         <span class="typing-dot"></span>
         <span class="typing-dot"></span>
       </div>`;
   }
+  if (chatAdvanced(c)) container.innerHTML += `<div class="thread-advance">${goButtonHtml(c)}</div>`;
   container.scrollTop = container.scrollHeight;
 }
 
@@ -1698,8 +1862,9 @@ function outlineActionsHtml(c, cls) {
 // Chat input and quick prompts stay off until the course has an outline.
 function syncChatLock() {
   const locked = Boolean(state.currentCourse?.needs_outline);
-  $("chat-input").disabled = locked;
+  $("chat-input").disabled = locked || chatAdvanced(state.currentCourse);
   $("chat-locked-hint").classList.toggle("hidden", !locked);
+  if (state.currentCourse) renderChatHint(state.currentCourse);
   setChatBusy(chatBusyHere());
 }
 
@@ -1760,6 +1925,7 @@ function renderSkillMap() {
               if (u.open_gaps) tags.push(`<span class="badge badge-danger">${u.open_gaps} gap</span>`);
               if (u.held) tags.push(`<span class="badge badge-warn">${escapeHtml(u.held)}</span>`);
               if (u.due_date) tags.push(`<span class="badge ${u.is_due ? "badge-cyan" : "badge-muted"}">due ${escapeHtml(u.due_date.slice(5))}</span>`);
+              if (u.message_count > 0) tags.push(`<span class="unit-msgs" role="img" aria-label="${u.message_count} message${u.message_count === 1 ? "" : "s"}">${BUBBLE_SVG}<span aria-hidden="true">${u.message_count}</span></span>`);
               return `
                 <button class="unit-row ${isFocus ? "focus" : ""} ${mastered ? "mastered" : ""}" type="button" data-focus-unit="${escapeHtml(u.unit_code)}">
                   <div class="unit-info">
@@ -2069,22 +2235,24 @@ function chatBusyHere() {
   return Boolean(slug && state.chatPending.has(slug));
 }
 
-// The chat box keeps a separate unsent text per course.
+// The chat box keeps a separate unsent text per thread (course + unit).
 function stashChatDraft() {
-  const slug = state.currentCourse?.slug;
+  const c = state.currentCourse;
   const input = $("chat-input");
-  if (!slug || !input) return;
-  if (input.value) state.chatDrafts.set(slug, input.value);
-  else state.chatDrafts.delete(slug);
+  if (!c || !input) return;
+  const key = chatDraftKey(c);
+  if (input.value) state.chatDrafts.set(key, input.value);
+  else state.chatDrafts.delete(key);
 }
 
-function restoreChatDraft(slug) {
+function restoreChatDraft() {
+  const c = state.currentCourse;
   const input = $("chat-input");
-  if (input) input.value = state.chatDrafts.get(slug) || "";
+  if (input) input.value = c ? state.chatDrafts.get(chatDraftKey(c)) || "" : "";
 }
 
 function setChatBusy(busy) {
-  const off = busy || Boolean(state.currentCourse?.needs_outline);
+  const off = busy || Boolean(state.currentCourse?.needs_outline) || chatAdvanced(state.currentCourse);
   $("btn-send-chat").disabled = off;
   document.querySelectorAll(".quick-prompts .chip").forEach((chip) => {
     chip.disabled = off;
@@ -2093,14 +2261,16 @@ function setChatBusy(busy) {
 
 async function sendChatMessage(text) {
   const c = state.currentCourse;
-  if (!c || state.chatPending.has(c.slug) || c.needs_outline) return false;
+  if (!c || state.chatPending.has(c.slug) || c.needs_outline || chatAdvanced(c)) return false;
   const trimmed = text.trim();
   if (!trimmed) return false;
 
   const slug = c.slug;
-  state.chatPending.set(slug, trimmed);
+  const sentUnitId = c.focus_unit_id ?? null;
+  const draftKey = `${slug}:${sentUnitId ?? ""}`;
+  state.chatPending.set(slug, { text: trimmed, unitId: sentUnitId, unitCode: c.focus_unit || "" });
   renderChatMessages();
-  setChatBusy(true);
+  syncChatLock();
 
   try {
     // Server picks the provider/model configured for the "learn" task.
@@ -2112,7 +2282,12 @@ async function sendChatMessage(text) {
     const adv = res.applied?.advance || null;
     if (adv) noteAdvance(slug, adv);
     if (state.currentCourse?.slug === slug) {
+      // Stay on the answered thread when the reply moved the focus on; the user decides when to follow.
+      const watching = viewedUnitId(state.currentCourse) === sentUnitId;
       state.currentCourse = res.course;
+      if (watching && (res.course.focus_unit_id ?? null) !== sentUnitId && findUnitById(res.course, sentUnitId)) {
+        state.viewedUnit.set(slug, sentUnitId);
+      }
       if (adv) ensureAdvanceLine(res.course, adv);
       renderCourseStudio();
     }
@@ -2126,16 +2301,76 @@ async function sendChatMessage(text) {
     state.chatPending.delete(slug);
     if (state.currentCourse?.slug === slug) {
       renderChatMessages();
-      if (!$("chat-input").value) $("chat-input").value = trimmed;
-    } else if (!state.chatDrafts.has(slug)) {
-      // The user moved to another course: give the text back to its own course, not this one.
-      state.chatDrafts.set(slug, trimmed);
+      if (!$("chat-input").value && chatDraftKey(state.currentCourse) === draftKey) $("chat-input").value = trimmed;
+      else if (!state.chatDrafts.has(draftKey)) state.chatDrafts.set(draftKey, trimmed);
+    } else if (!state.chatDrafts.has(draftKey)) {
+      // The user moved to another course: give the text back to its own thread, not this one.
+      state.chatDrafts.set(draftKey, trimmed);
     }
     showToast(`${c.topic}: ${err.message}`, true);
     return false;
   } finally {
     state.chatPending.delete(slug);
-    setChatBusy(chatBusyHere());
+    if (state.currentCourse) syncChatLock();
+  }
+}
+
+// Sets the focus unit; the chat switches to that unit's thread at once. Errors are the only toast.
+async function focusUnit(unitCode) {
+  const slug = state.currentCourse?.slug;
+  if (!slug) return;
+  try {
+    const updated = await api(`/api/courses/${encodeURIComponent(slug)}/focus`, {
+      method: "POST",
+      body: JSON.stringify({ unit_code: unitCode }),
+    });
+    if (state.currentCourse?.slug !== slug) return;
+    stashChatDraft();
+    state.currentCourse = updated;
+    state.viewedUnit.delete(slug);
+    restoreChatDraft();
+    renderCourseStudio();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function clearChatThread(mode) {
+  const c = state.currentCourse;
+  if (!c) return;
+  const slug = c.slug;
+  let body = null;
+  let question = "Clear all messages in this course? This cannot be undone.";
+  let done = "All messages cleared";
+  if (mode !== "all") {
+    const v = viewedUnitId(c);
+    const u = findUnitById(c, v);
+    if (u) {
+      body = { unit_id: u.id };
+      question = `Clear the conversation for unit ${u.unit_code}? This cannot be undone.`;
+      done = `Thread ${u.unit_code} cleared`;
+    } else {
+      body = { orphans: true };
+      question = "Clear the earlier messages that belong to no unit? This cannot be undone.";
+      done = "Earlier messages cleared";
+    }
+  }
+  if (!confirm(question)) return;
+  try {
+    await api(`/api/courses/${encodeURIComponent(slug)}/chat`, {
+      method: "DELETE",
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    if (!body) state.sysLines.delete(slug);
+    const fresh = await api(`/api/courses/${encodeURIComponent(slug)}`);
+    if (state.currentCourse?.slug === slug) {
+      state.currentCourse = fresh;
+      renderCourseStudio();
+    }
+    loadDashboard().catch(() => {});
+    showToast(done);
+  } catch (err) {
+    showToast(err.message, true);
   }
 }
 
@@ -2143,8 +2378,6 @@ async function undoGrade(messageId) {
   const cur = state.currentCourse;
   if (!cur || !messageId || state.undoBusy.has(cur.slug) || state.chatPending.has(cur.slug)) return;
   const slug = cur.slug;
-  const msgs = cur.messages || [];
-  const pos = msgs.findIndex((m) => m.id === messageId) + 1;
   state.undoBusy.add(slug);
   renderChatMessages();
   try {
@@ -2155,10 +2388,7 @@ async function undoGrade(messageId) {
     state.undoBusy.delete(slug);
     const u = res.undone || {};
     const unit = String(u.unit || "");
-    if (pos) {
-      const list = (state.sysLines.get(slug) || []).filter((l) => l.after !== pos);
-      state.sysLines.set(slug, list);
-    }
+    state.sysLines.set(slug, (state.sysLines.get(slug) || []).filter((l) => l.afterId !== messageId));
     if (unit) {
       state.masteredUnits.delete(`${slug}:${unit}`);
       state.doneModules.delete(`${slug}:${unit.split(".")[0]}`);
@@ -2227,14 +2457,17 @@ function ensureAdvanceLine(course, adv) {
   } catch {}
   if (saved || !last) return;
   const list = state.sysLines.get(course.slug) || [];
-  for (const text of advanceLines(adv)) list.push({ after: msgs.length, text });
+  if (last.id == null) return;
+  for (const text of advanceLines(adv)) list.push({ afterId: last.id, text });
   state.sysLines.set(course.slug, list);
 }
 
 function addSystemLine(slug, text) {
   if (state.currentCourse?.slug !== slug) return;
   const list = state.sysLines.get(slug) || [];
-  list.push({ after: (state.currentCourse.messages || []).length, text });
+  const lastMsg = (state.currentCourse.messages || []).at(-1);
+  if (lastMsg?.id == null) return;
+  list.push({ afterId: lastMsg.id, text });
   state.sysLines.set(slug, list);
 }
 
@@ -2524,6 +2757,8 @@ function resetAfterRestore() {
   state.currentCourse = null;
   state.dashboard = null;
   state.sysLines.clear();
+  state.viewedUnit.clear();
+  state.chatView.clear();
   showView("dashboard");
 }
 
@@ -4130,19 +4365,19 @@ function bindEvents() {
       openCourse(openBtn.dataset.openCourse);
       return;
     }
+    const viewBtn = e.target.closest("[data-chat-view]");
+    if (viewBtn && state.currentCourse) {
+      setChatView(viewBtn.dataset.chatView, { focus: Boolean(viewBtn.closest("#chat-thread-head")) });
+      return;
+    }
+    const clearBtn = e.target.closest("[data-clear-thread]");
+    if (clearBtn && state.currentCourse) {
+      clearChatThread(clearBtn.dataset.clearThread);
+      return;
+    }
     const focusBtn = e.target.closest("[data-focus-unit]");
     if (focusBtn && state.currentCourse) {
-      try {
-        const updated = await api(`/api/courses/${encodeURIComponent(state.currentCourse.slug)}/focus`, {
-          method: "POST",
-          body: JSON.stringify({ unit_code: focusBtn.dataset.focusUnit }),
-        });
-        state.currentCourse = updated;
-        renderCourseStudio();
-        showToast(`Focus set to unit ${focusBtn.dataset.focusUnit}`);
-      } catch (err) {
-        showToast(err.message, true);
-      }
+      focusUnit(focusBtn.dataset.focusUnit);
       return;
     }
     const splitBtn = e.target.closest("[data-split-module]");
@@ -4170,6 +4405,15 @@ function bindEvents() {
     });
   });
 
+  // Thread view tabs: arrow keys move between "This unit" and "All".
+  document.addEventListener("keydown", (e) => {
+    const tab = e.target.closest?.("#chat-thread-head [role=tab]");
+    if (!tab || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+    e.preventDefault();
+    const next = e.key === "ArrowRight" || e.key === "End" ? "all" : "unit";
+    setChatView(next, { focus: true });
+  });
+
   // Quick Prompt Chips
   document.querySelectorAll(".quick-prompts .chip").forEach((chip) => {
     chip.addEventListener("click", () => sendChatMessage(chip.dataset.prompt));
@@ -4183,7 +4427,7 @@ function bindEvents() {
     if (!txt.trim()) return;
     const slug = state.currentCourse?.slug;
     input.value = "";
-    if (slug) state.chatDrafts.delete(slug);
+    if (state.currentCourse) state.chatDrafts.delete(chatDraftKey(state.currentCourse));
     sendChatMessage(txt).then((ok) => {
       // Rejected before sending (busy or locked): put the text back, but only in its own course.
       if (!ok && state.currentCourse?.slug === slug && !state.chatPending.has(slug) && !input.value) input.value = txt;

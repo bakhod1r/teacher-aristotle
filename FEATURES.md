@@ -70,6 +70,8 @@ A native **Rust + SQLite** personal learning studio built around the **Teacher A
 - **Separate Chats:** Each course keeps its own pending request, typing indicator and unsent draft; a late response never paints over another course.
 - **Undo Grade:** The most recent tutor grade of a course can be taken back from its chat badge; score, review dates, gaps and focus return to the state before that answer.
 - **Private Files:** On unix the database, its WAL files and backups are mode 0600 and the data directory 0700.
+- **One Chat Per Unit:** Each unit has its own conversation; clicking a unit in the skill map switches the chat to it, and "All" shows the whole course history. Only the current unit's last six messages are sent to the AI.
+- **Smaller Prompts:** The tutor prompt lists units in full only for the current module, gaps only for the current unit, and replies are kept short (1200-token cap on the API providers). Each chat call logs its prompt, history and reply sizes.
 - **Placement Check:** After a course is created (or from the studio's `Placement check` button) the app asks one open question per module, grades the answers, sets starting scores, and generates sub-courses for every module scored below 50 (up to four, weakest first). Re-running it never duplicates sub-courses.
 - **Reading Settings Panel:** Floating button (bottom-right) opens one panel for 12 themes, reading font, size, margin, bold, bionic, focus, and full screen, with reset. All UI preferences are stored in SQLite (`/api/prefs`).
 - **One Timer:** The course session timer is merged into the Pomodoro; the studio header shows the same timer, sized by the course's session length, and logs focus time to the course it was started in.

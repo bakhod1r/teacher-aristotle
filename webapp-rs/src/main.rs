@@ -3,14 +3,14 @@ mod backup;
 mod db;
 
 use crate::ai::{
-    ChatTurn, DiagAnswer, OutlineOpts, build_tutor_system_prompt, call_llm, generate_diagnostic_questions, generate_topic_questions,
+    ChatTurn, DiagAnswer, OutlineOpts, build_thread_history, build_tutor_system_prompt, call_llm, chat_stats_line, generate_diagnostic_questions, generate_topic_questions,
     grade_and_design, grade_diagnostic, norm_stage, plan_evidence, plan_to_seeds, select_weak, stage_label, topic_exists,
     generate_course_outline, generate_goal_roadmap, generate_unit_names,
     get_providers_status, is_valid_provider, parse_aristotle_update, refresh_gemini_models,
 };
-use crate::db::{AristotleDB, DraftError, EditError, MODULE_HAS_UNITS, ModuleSeed, OutlineError, UndoError, today_iso};
+use crate::db::{AristotleDB, ClearScope, DraftError, EditError, MODULE_HAS_UNITS, ModuleSeed, OutlineError, UndoError, today_iso};
 use axum::{
-    Json, Router,
+    Json, Router, body::Bytes,
     extract::{Path as AxumPath, Query, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
@@ -495,34 +495,24 @@ async fn api_chat(
     let provider = body.get("provider").and_then(|v| v.as_str());
     let model = body.get("model").and_then(|v| v.as_str());
 
-    let mut history: Vec<ChatTurn> = course["messages"]
-        .as_array()
-        .map(|arr| {
-            let start = arr.len().saturating_sub(14);
-            arr[start..]
-                .iter()
-                .filter_map(|m| {
-                    let r = m["role"].as_str()?;
-                    let c = m["content"].as_str()?;
-                    if r == "user" || r == "assistant" {
-                        Some(ChatTurn { role: r.into(), content: c.into() })
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // Thread = messages of the focus unit at request time; stays fixed even if the answer auto-advances.
+    let focus_unit_id = course["focus_unit_id"].as_i64();
+    let mut history = build_thread_history(course["messages"].as_array().map_or(&[][..], Vec::as_slice), focus_unit_id);
     history.push(ChatTurn { role: "user".into(), content: user_text.into() });
 
     let system_prompt = build_tutor_system_prompt(&course);
-    let (raw_reply, prov_used, model_used) = match call_llm(&st.http, &st.db, &system_prompt, &history, provider, model, false, "learn").await {
-        Ok(res) => res,
-        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
-    };
+    let (raw_reply, prov_used, model_used) =
+        match call_llm(&st.http, &st.db, &system_prompt, &history, provider, model, false, "learn", Some(1200)).await {
+            Ok(res) => res,
+            Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
+        };
+    println!(
+        "{}",
+        chat_stats_line(&slug, course["focus_unit"].as_str(), &system_prompt, &history, &raw_reply, &prov_used, &model_used)
+    );
 
     // Persist the user message only now that the LLM call succeeded (no orphan on failure).
-    let user_msg = match st.db.add_message(&slug, "user", user_text, "", "", &json!({})) {
+    let user_msg = match st.db.add_message(&slug, "user", user_text, "", "", &json!({}), focus_unit_id) {
         Ok(m) => m,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
@@ -572,7 +562,7 @@ async fn api_chat(
 
     let assistant_msg = match st
         .db
-        .add_message(&slug, "assistant", &clean_reply, &prov_used, &model_used, &applied)
+        .add_message(&slug, "assistant", &clean_reply, &prov_used, &model_used, &applied, focus_unit_id)
     {
         Ok(m) => m,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -590,8 +580,16 @@ async fn api_chat(
     .into_response()
 }
 
-async fn api_clear_chat(State(st): State<SharedState>, AxumPath(slug): AxumPath<String>) -> Json<Value> {
-    let _ = st.db.clear_messages(&slug);
+async fn api_clear_chat(State(st): State<SharedState>, AxumPath(slug): AxumPath<String>, body: Bytes) -> Json<Value> {
+    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let scope = if parsed["orphans"].as_bool() == Some(true) || parsed.get("unit_id").is_some_and(Value::is_null) {
+        ClearScope::Orphans
+    } else if let Some(u) = parsed["unit_id"].as_i64() {
+        ClearScope::Unit(u)
+    } else {
+        ClearScope::All
+    };
+    let _ = st.db.clear_messages(&slug, scope);
     Json(json!({ "cleared": true }))
 }
 
@@ -1264,6 +1262,7 @@ async fn main() {
         .route("/api/courses/{slug}/undo-grade", post(api_undo_grade))
         .route("/api/courses/{slug}/terms", post(api_add_term))
         .route("/api/courses/{slug}/chat", post(api_chat).delete(api_clear_chat))
+        .route("/api/courses/{slug}/chat/clear", post(api_clear_chat))
         .route("/api/courses/{slug}/diagnostic/start", post(api_diag_start))
         .route("/api/courses/{slug}/diagnostic/finish", post(api_diag_finish))
         .route(

@@ -332,7 +332,8 @@
         <div class="studio-grid">
           <!-- Chat Column -->
           <div class="chat-panel">
-            <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+            <div id="chat-thread-head" class="thread-head hidden"></div>
+            <div id="chat-messages" class="chat-messages" role="tabpanel" aria-live="polite"></div>
 
             <div class="quick-prompts" aria-label="Quick tutor actions">
               <button class="chip" type="button" data-prompt="Continue the current unit with a short concept and a check question.">Continue Unit</button>
@@ -343,6 +344,8 @@
             </div>
 
             <p id="chat-locked-hint" class="chat-locked-hint hidden" role="status">The tutor unlocks once this course has an outline. Check your level or build the course first.</p>
+
+            <p id="chat-hint" class="chat-hint hidden" role="status"></p>
 
             <form id="chat-form" class="chat-composer">
               <textarea id="chat-input" rows="2" placeholder="Answer the tutor's question or ask anything about this course... (Enter to send, Shift+Enter for newline)" required></textarea>
