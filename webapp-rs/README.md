@@ -139,6 +139,8 @@ With `--host 0.0.0.0` (or `::`) the guard also accepts `Host` values that are pr
 
 ## Run at login on macOS
 
+The quick way: `scripts/install-macos.sh` builds the app, installs the binary under `~/.teacher-aristotle/bin`, writes the LaunchAgent and starts (or restarts) it. Run it again after every update. The manual steps it performs are below.
+
 Use a copy of the binary so rebuilding does not replace the file launchd is running.
 
 ```bash
@@ -216,12 +218,17 @@ The PATH entry matters because launchd gives agents a minimal PATH, and the app 
 cargo test
 cargo clippy --all-targets
 node --check static/app.js
+cargo build --release && scripts/smoke.sh
 ```
+
+`scripts/smoke.sh` starts the built binary on a throwaway port with a temporary database and an empty home directory, then drives the HTTP API end to end without any AI provider: courses, level check draft, scoring, auto-advance, undo, edit, backups, export and Git sync against a local bare repository. CI runs all of the above on every push.
 
 Layout:
 
 - `Cargo.toml`: package `teacher-aristotle-web`, dependencies.
 - `src/main.rs`: CLI parsing, HTTP routes, the Host/Origin guard, backup and export endpoints.
+- `src/sync.rs`: Git sync (JSON export files, git commands, restore from the repository).
+- `scripts/`: `install-macos.sh` and `smoke.sh`.
 - `src/db.rs`: SQLite schema and migrations, scoring engine, courses, habits, Pomodoro, dashboard, legacy JSON import.
 - `src/ai.rs`: provider detection, key lookup, Gemini, Claude CLI and Claude API calls, prompts, placement and level checks.
 - `src/backup.rs`: backups, retention, restore, JSON export.

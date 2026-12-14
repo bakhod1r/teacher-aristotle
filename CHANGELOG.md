@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.6.0 - 2026-12-14
+
+Web studio (`webapp-rs/`), a local Rust app with an embedded UI and SQLite storage.
+
+Added:
+- Hierarchical courses with a compact sidebar tree and a per-course action menu.
+- Level first: a course is created empty, a five-question level check sets the level, then the
+  outline is built for it. An unfinished check is saved and can be resumed.
+- One chat thread per unit, with an "All" view; only the current thread goes to the model.
+- Automatic stage switching: a mastered unit moves the focus on, and the next empty module
+  gets its units built.
+- Edit course dialog with explicit save: rename, change the goal, reorder, move, add and delete
+  modules and units.
+- Undo for the most recent tutor grade.
+- Per-task model selection (tutor chat, planning, everything else) across Gemini API, Claude CLI
+  and Claude API.
+- Backups: daily, before destructive migrations and before restores; restore, download and a
+  JSON export without API keys.
+- Git sync: an hourly push of a JSON copy to a private repository, and restore from it.
+- Reading settings (12 themes, fonts, size, margins), stored in SQLite.
+- Pomodoro timer merged with the session timer, habits, activity heatmap, Anki export.
+- `--help`, `--version`, `--no-backup`; `scripts/install-macos.sh`; `scripts/smoke.sh`; CI.
+
+Changed:
+- New units start at 0% instead of 10%; untouched units of existing courses were moved to 0.
+- The tutor stays on the focus unit, and a grade always goes to that unit.
+- The port is bound before the database is opened; database and backup files are private
+  (0600/0700 on unix).
+
+Removed:
+- The Python web app, course categories, the language picker, the manual score tab, goal
+  creation from the UI, and desktop notifications.
+
 ## 0.4.0 - 2026-12-14
 
 Added:

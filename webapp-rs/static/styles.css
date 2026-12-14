@@ -62,10 +62,10 @@
 /* ---------- Themes ---------- */
 
 [data-theme="midnight"] {
-  --color-primary: #8B5CF6;
-  --color-primary-hover: #7C3AED;
-  --color-primary-soft: rgba(139, 92, 246, 0.18);
-  --color-on-primary: #FFFFFF;
+  --color-primary: #A78BFA;
+  --color-primary-hover: #C4B5FD;
+  --color-primary-soft: rgba(167, 139, 250, 0.18);
+  --color-on-primary: #0B1020;
   --color-secondary: #A78BFA;
   --color-accent: #22D3EE;
   --color-accent-hover: #06B6D4;
@@ -123,8 +123,8 @@
 }
 
 [data-theme="forest"] {
-  --color-primary: #059669;
-  --color-primary-hover: #047857;
+  --color-primary: #047857;
+  --color-primary-hover: #065F46;
   --color-primary-soft: #D1FAE5;
   --color-on-primary: #FFFFFF;
   --color-secondary: #34D399;
