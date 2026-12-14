@@ -55,7 +55,21 @@ cargo build --release
 
 Open http://teacher-aristotle.localhost:3847 (or start with `--open` and the browser opens it for you).
 
-That name always points at your own machine; `http://127.0.0.1:3847` is the same app. Use the name: after the first visit, typing `teacher` in the address bar is enough for the browser to complete it. Stay with one of the two addresses, because browsers keep unsent chat drafts per address.
+That name always points at your own machine; `http://127.0.0.1:3847` is the same app. Stay with one address, because browsers keep unsent chat drafts per address.
+
+### A short address
+
+Start with `--short-url` and the app also answers on port 80, so the address is just `http://teacher-aristotle.localhost`. After the first visit, typing `teacher-aristotle` in the address bar is enough: the browser completes it. `brew services` and `scripts/install-macos.sh` turn this on.
+
+Without root, port 80 can only be opened on all network interfaces, so the app does that and then refuses every connection that does not come from this machine. Other devices on your network get `403`. If another program already uses port 80, the app prints a warning and keeps working on port 3847. On Linux, binding port 80 usually needs extra privileges, so there the flag only prints that warning. The macOS firewall, when it is on, may ask whether to allow incoming connections; either answer works, because only local connections are served.
+
+To open it as plain `http://teacher-aristotle/`, with no suffix, add the name to your hosts file once:
+
+```bash
+echo "127.0.0.1 teacher-aristotle" | sudo tee -a /etc/hosts
+```
+
+Type the trailing slash the first time, otherwise the browser treats a single word as a search.
 
 The HTML, CSS and JS in `static/` are embedded in the binary with `include_str!`. After editing anything in `static/`, rebuild.
 
@@ -68,6 +82,7 @@ The HTML, CSS and JS in `static/` are embedded in the binary with `include_str!`
 | `--db <path>` | see below | SQLite database file. Overrides `TEACHER_ARISTOTLE_DB`. |
 | `--no-backup` | backups on | Disable automatic backups. |
 | `--open` | off | Open the app in the default browser after starting. |
+| `--short-url` | off | Also answer on port 80, for this machine only, so the address needs no port. |
 | `-h`, `--help` | | Print usage and exit. |
 | `-V`, `--version` | | Print version and exit. |
 

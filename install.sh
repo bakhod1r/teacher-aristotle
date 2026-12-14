@@ -199,7 +199,8 @@ if [ "$SKILL_ONLY" = 0 ]; then
       say "To run it by name, add $PREFIX/bin to your PATH."
       ;;
   esac
-  say "Add --open and it opens the page in your browser: http://teacher-aristotle.localhost:3847"
-  say "After the first visit, typing 'teacher' in the address bar brings it back."
+  say "It opens http://teacher-aristotle.localhost:3847 in your browser."
+  say "Add --short-url and the address needs no port: http://teacher-aristotle.localhost"
+  say "After the first visit, typing 'teacher-aristotle' in the address bar brings it back."
   say "An already running copy keeps the old version until you restart it."
 fi

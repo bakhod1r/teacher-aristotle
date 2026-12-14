@@ -15,7 +15,7 @@ class TeacherAristotle < Formula
   end
 
   service do
-    run [opt_bin/"teacher-aristotle-web", "--host", "127.0.0.1", "--port", "3847"]
+    run [opt_bin/"teacher-aristotle-web", "--host", "127.0.0.1", "--port", "3847", "--short-url"]
     keep_alive crashed: true
     environment_variables PATH: std_service_path_env
     log_path var/"log/teacher-aristotle-web.log"
@@ -28,8 +28,9 @@ class TeacherAristotle < Formula
         brew services start teacher-aristotle
       or run it once in a terminal:
         teacher-aristotle-web --open
-      Then open http://teacher-aristotle.localhost:3847
-      After the first visit, typing "teacher" in the address bar brings it back.
+      Then open http://teacher-aristotle.localhost (with brew services), or
+      http://teacher-aristotle.localhost:3847 (when started by hand without --short-url).
+      After the first visit, typing "teacher-aristotle" in the address bar brings it back.
 
       Data is kept in ~/.teacher-aristotle and is not removed on uninstall.
 

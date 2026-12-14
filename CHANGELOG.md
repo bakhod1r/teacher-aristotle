@@ -6,9 +6,10 @@ Added:
 - Git sync also writes pages meant for reading: `README.md` lists every course with progress,
   target, open gaps and last message, and `courses/<course>.md` holds the skill map, gaps,
   terms and the chat threads of that course. Restore still reads only the `.json` files.
-- The app answers at `http://teacher-aristotle.localhost:3847`, a name the browser can complete
-  from `teacher`. `--open` opens it in the default browser, and `scripts/install-macos.sh`
-  opens it once after installing.
+- The app answers at `http://teacher-aristotle.localhost:3847`. With `--short-url` it also
+  answers on port 80 for this machine only, so the address is `http://teacher-aristotle.localhost`
+  and the browser completes it from `teacher-aristotle`. `--open` opens the app in the default
+  browser; `scripts/install-macos.sh` and the Homebrew service turn the short address on.
 - `install.sh`: installs the release binary for the machine after checking its SHA-256, or
   builds from source; `--skill` also installs the agent skill.
 - Homebrew formula with a `brew services` definition, in `Formula/`.

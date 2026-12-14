@@ -12,7 +12,7 @@ use crate::ai::{
 use crate::db::{AristotleDB, ClearScope, DraftError, EditError, MODULE_HAS_UNITS, ModuleSeed, OutlineError, UndoError, today_iso};
 use axum::{
     Json, Router, body::Bytes,
-    extract::{Path as AxumPath, Query, Request, State},
+    extract::{ConnectInfo, Path as AxumPath, Query, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -63,6 +63,18 @@ fn host_name(authority: &str) -> &str {
 /// A name that is easy to type and to find again in the address bar. Names under `.localhost`
 /// always resolve to the loopback interface, so accepting it does not widen access.
 const FRIENDLY_HOST: &str = "teacher-aristotle.localhost";
+/// The same without a suffix, for people who add `127.0.0.1 teacher-aristotle` to /etc/hosts.
+const BARE_HOST: &str = "teacher-aristotle";
+
+/// Guards the extra port 80 listener. Without root that port can only be bound on all
+/// interfaces, so every connection that does not come from this machine is refused here.
+async fn loopback_only(ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
+    if peer.ip().to_canonical().is_loopback() {
+        next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, "Local connections only").into_response()
+    }
+}
 
 /// The address to show and open: the friendly name when the app listens on loopback.
 fn public_url(host: &str, port: u16) -> String {
@@ -107,7 +119,7 @@ fn check_request_origin(host_hdr: Option<&str>, origin: Option<&str>, bind_host:
     let bind = bind_host.trim().to_ascii_lowercase();
     let bind = if bind.contains(':') && !bind.starts_with('[') { format!("[{bind}]") } else { bind };
     let wildcard = matches!(bind.as_str(), "0.0.0.0" | "::" | "[::]");
-    if !(matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]" | FRIENDLY_HOST)
+    if !(matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]" | FRIENDLY_HOST | BARE_HOST)
         || name == bind
         || (wildcard && is_lan_host(&name)))
     {
@@ -1143,6 +1155,8 @@ OPTIONS:
                                                        else ~/.teacher-aristotle/aristotle.db)
     --no-backup       Disable automatic backups (for tests/scratch databases)
     --open            Open the app in the default browser after starting
+    --short-url       Also answer on port 80, for this machine only, so the address
+                      needs no port: http://teacher-aristotle.localhost
     -h, --help        Print this help and exit
     -V, --version     Print version and exit
 
@@ -1162,6 +1176,7 @@ struct Config {
     db: Option<PathBuf>,
     backup: bool,
     open: bool,
+    short_url: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1173,7 +1188,7 @@ enum Cli {
 
 /// Parses command-line arguments (without argv[0]). `env_db` is the `TEACHER_ARISTOTLE_DB` fallback.
 fn parse_args<I: IntoIterator<Item = String>>(args: I, env_db: Option<String>) -> Result<Cli, String> {
-    let mut cfg = Config { host: "127.0.0.1".to_string(), port: 3847, db: None, backup: true, open: false };
+    let mut cfg = Config { host: "127.0.0.1".to_string(), port: 3847, db: None, backup: true, open: false, short_url: false };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1181,6 +1196,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I, env_db: Option<String>) -
             "-V" | "--version" => return Ok(Cli::Version),
             "--no-backup" => cfg.backup = false,
             "--open" => cfg.open = true,
+            "--short-url" => cfg.short_url = true,
             "--host" => cfg.host = args.next().ok_or("--host requires a value")?,
             "--port" => {
                 let v = args.next().ok_or("--port requires a value")?;
@@ -1351,7 +1367,21 @@ async fn main() {
         .layer(middleware::from_fn_with_state(Arc::new(host.clone()), local_guard))
         .with_state(state);
 
-    let url = public_url(&host, addr.port());
+    let mut url = public_url(&host, addr.port());
+    if cfg.short_url {
+        match tokio::net::TcpListener::bind(("0.0.0.0", 80)).await {
+            Ok(l80) => {
+                let app80 = app.clone().layer(middleware::from_fn(loopback_only));
+                tokio::spawn(async move {
+                    if let Err(e) = axum::serve(l80, app80.into_make_service_with_connect_info::<SocketAddr>()).await {
+                        eprintln!("[aristotle-rs] warning: port 80 listener stopped: {e}");
+                    }
+                });
+                url = format!("http://{FRIENDLY_HOST}");
+            }
+            Err(e) => eprintln!("[aristotle-rs] warning: --short-url: cannot listen on port 80 ({e}); use the address below"),
+        }
+    }
     println!("[aristotle-rs] URL: {url}");
     if url != format!("http://{addr}") {
         println!("[aristotle-rs] Also at: http://{addr}");
@@ -1618,7 +1648,9 @@ mod tests {
         assert!(check_request_origin(Some(friendly), Some("http://teacher-aristotle.localhost:3847"), "127.0.0.1").is_ok());
         assert!(check_request_origin(Some("Teacher-Aristotle.LOCALHOST:3847"), None, "127.0.0.1").is_ok());
         assert!(check_request_origin(Some(friendly), Some("http://evil.localhost:3847"), "127.0.0.1").is_err());
-        for bad in ["evil.localhost:3847", "teacher-aristotle.localhost.evil.example", "x.teacher-aristotle.localhost"] {
+        assert!(check_request_origin(Some("teacher-aristotle"), Some("http://teacher-aristotle"), "127.0.0.1").is_ok());
+        assert!(check_request_origin(Some("teacher-aristotle.localhost"), Some("http://teacher-aristotle.localhost"), "127.0.0.1").is_ok());
+        for bad in ["evil.localhost:3847", "teacher-aristotle.evil.example", "teacher-aristotle.localhost.evil.example", "x.teacher-aristotle.localhost"] {
             assert!(check_request_origin(Some(bad), None, "127.0.0.1").is_err(), "{bad}");
         }
         assert_eq!(public_url("127.0.0.1", 3847), "http://teacher-aristotle.localhost:3847");
