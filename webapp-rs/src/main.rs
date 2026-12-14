@@ -60,6 +60,33 @@ fn host_name(authority: &str) -> &str {
     }
 }
 
+/// A name that is easy to type and to find again in the address bar. Names under `.localhost`
+/// always resolve to the loopback interface, so accepting it does not widen access.
+const FRIENDLY_HOST: &str = "teacher-aristotle.localhost";
+
+/// The address to show and open: the friendly name when the app listens on loopback.
+fn public_url(host: &str, port: u16) -> String {
+    match host {
+        "127.0.0.1" | "localhost" => format!("http://{FRIENDLY_HOST}:{port}"),
+        h if h.contains(':') && !h.starts_with('[') => format!("http://[{h}]:{port}"),
+        h => format!("http://{h}:{port}"),
+    }
+}
+
+/// Opens `url` in the default browser. Failure is only reported: the server keeps running.
+fn open_browser(url: &str) {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let spawned = std::process::Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Err(e) = spawned {
+        eprintln!("[aristotle-rs] warning: could not open the browser ({opener}: {e}). Open {url} yourself.");
+    }
+}
+
 /// Private / link-local IPv4 literal or an mDNS `.local` name.
 fn is_lan_host(name: &str) -> bool {
     if name.ends_with(".local") && name.len() > ".local".len() {
@@ -80,7 +107,7 @@ fn check_request_origin(host_hdr: Option<&str>, origin: Option<&str>, bind_host:
     let bind = bind_host.trim().to_ascii_lowercase();
     let bind = if bind.contains(':') && !bind.starts_with('[') { format!("[{bind}]") } else { bind };
     let wildcard = matches!(bind.as_str(), "0.0.0.0" | "::" | "[::]");
-    if !(matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+    if !(matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]" | FRIENDLY_HOST)
         || name == bind
         || (wildcard && is_lan_host(&name)))
     {
@@ -1115,6 +1142,7 @@ OPTIONS:
                                                        $TEACHER_ARISTOTLE_DIR/aristotle.db,
                                                        else ~/.teacher-aristotle/aristotle.db)
     --no-backup       Disable automatic backups (for tests/scratch databases)
+    --open            Open the app in the default browser after starting
     -h, --help        Print this help and exit
     -V, --version     Print version and exit
 
@@ -1133,6 +1161,7 @@ struct Config {
     port: u16,
     db: Option<PathBuf>,
     backup: bool,
+    open: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1144,13 +1173,14 @@ enum Cli {
 
 /// Parses command-line arguments (without argv[0]). `env_db` is the `TEACHER_ARISTOTLE_DB` fallback.
 fn parse_args<I: IntoIterator<Item = String>>(args: I, env_db: Option<String>) -> Result<Cli, String> {
-    let mut cfg = Config { host: "127.0.0.1".to_string(), port: 3847, db: None, backup: true };
+    let mut cfg = Config { host: "127.0.0.1".to_string(), port: 3847, db: None, backup: true, open: false };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Cli::Help),
             "-V" | "--version" => return Ok(Cli::Version),
             "--no-backup" => cfg.backup = false,
+            "--open" => cfg.open = true,
             "--host" => cfg.host = args.next().ok_or("--host requires a value")?,
             "--port" => {
                 let v = args.next().ok_or("--port requires a value")?;
@@ -1321,7 +1351,14 @@ async fn main() {
         .layer(middleware::from_fn_with_state(Arc::new(host.clone()), local_guard))
         .with_state(state);
 
-    println!("[aristotle-rs] URL: http://{addr}");
+    let url = public_url(&host, addr.port());
+    println!("[aristotle-rs] URL: {url}");
+    if url != format!("http://{addr}") {
+        println!("[aristotle-rs] Also at: http://{addr}");
+    }
+    if cfg.open {
+        open_browser(&url);
+    }
     if let Err(e) = axum::serve(listener, app).await {
         die(&format!("server error: {e}"), 1);
     }
@@ -1577,6 +1614,16 @@ mod tests {
     #[test]
     fn guard_allows_local_and_same_origin() {
         assert!(check_request_origin(Some("localhost:3847"), None, "127.0.0.1").is_ok());
+        let friendly = "teacher-aristotle.localhost:3847";
+        assert!(check_request_origin(Some(friendly), Some("http://teacher-aristotle.localhost:3847"), "127.0.0.1").is_ok());
+        assert!(check_request_origin(Some("Teacher-Aristotle.LOCALHOST:3847"), None, "127.0.0.1").is_ok());
+        assert!(check_request_origin(Some(friendly), Some("http://evil.localhost:3847"), "127.0.0.1").is_err());
+        for bad in ["evil.localhost:3847", "teacher-aristotle.localhost.evil.example", "x.teacher-aristotle.localhost"] {
+            assert!(check_request_origin(Some(bad), None, "127.0.0.1").is_err(), "{bad}");
+        }
+        assert_eq!(public_url("127.0.0.1", 3847), "http://teacher-aristotle.localhost:3847");
+        assert_eq!(public_url("0.0.0.0", 80), "http://0.0.0.0:80");
+        assert_eq!(public_url("::1", 3847), "http://[::1]:3847");
         assert!(check_request_origin(Some("127.0.0.1:3847"), Some("http://127.0.0.1:3847"), "127.0.0.1").is_ok());
         assert!(check_request_origin(Some("[::1]:3847"), Some("http://[::1]:3847"), "127.0.0.1").is_ok());
         assert!(check_request_origin(Some("myhost.lan:3847"), Some("http://myhost.lan:3847"), "myhost.lan").is_ok());

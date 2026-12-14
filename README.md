@@ -136,7 +136,8 @@ cargo build --release
 ./target/release/teacher-aristotle-web
 ```
 
-Then open http://127.0.0.1:3847.
+Then open http://teacher-aristotle.localhost:3847. After the first visit, typing
+`teacher` in the address bar is enough for the browser to complete the address.
 Providers, backups, Git sync, running at login and the security model are in
 [webapp-rs/README.md](webapp-rs/README.md); the full feature list is in
 [FEATURES.md](FEATURES.md).

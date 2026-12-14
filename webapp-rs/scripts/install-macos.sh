@@ -50,7 +50,13 @@ fi
 launchctl bootstrap "$DOMAIN" "$PLIST"
 
 for _ in $(seq 1 50); do
-  curl -fs "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && { echo "Teacher Aristotle is running at http://127.0.0.1:$PORT"; exit 0; }
+  if curl -fs "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
+    URL="http://teacher-aristotle.localhost:$PORT"
+    echo "Teacher Aristotle is running at $URL"
+    # Opening it once puts it in the browser history, so typing "teacher" finds it later.
+    [ "${TEACHER_ARISTOTLE_NO_OPEN:-0}" = 1 ] || open "$URL" || true
+    exit 0
+  fi
   sleep 0.2
 done
 echo "The app did not answer on port $PORT. See $HOME_DIR/logs/web.log" >&2

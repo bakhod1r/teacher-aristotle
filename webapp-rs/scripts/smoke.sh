@@ -67,6 +67,8 @@ code, _ = call("GET", "/api/courses", headers={"Origin": "http://evil.example"})
 check("foreign Origin is refused", code == 403, code)
 code, _ = call("GET", "/api/courses", headers={"Host": "evil.example"})
 check("foreign Host is refused", code == 403, code)
+code, _ = call("GET", "/api/courses", headers={"Host": "teacher-aristotle.localhost:3847"})
+check("friendly host name is accepted", code == 200, code)
 
 # --- provider without a key: everything below must work with template fallbacks ---
 code, s = call("POST", "/api/settings", {"active_provider": "gemini", "gemini_api_key": "SMOKE-SECRET-KEY"})

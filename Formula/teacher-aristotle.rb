@@ -27,8 +27,9 @@ class TeacherAristotle < Formula
       Start the web studio and keep it running at login:
         brew services start teacher-aristotle
       or run it once in a terminal:
-        teacher-aristotle-web
-      Then open http://127.0.0.1:3847
+        teacher-aristotle-web --open
+      Then open http://teacher-aristotle.localhost:3847
+      After the first visit, typing "teacher" in the address bar brings it back.
 
       Data is kept in ~/.teacher-aristotle and is not removed on uninstall.
 

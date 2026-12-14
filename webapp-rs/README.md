@@ -53,7 +53,9 @@ cargo build --release
 ./target/release/teacher-aristotle-web
 ```
 
-Open http://127.0.0.1:3847.
+Open http://teacher-aristotle.localhost:3847 (or start with `--open` and the browser opens it for you).
+
+That name always points at your own machine; `http://127.0.0.1:3847` is the same app. Use the name: after the first visit, typing `teacher` in the address bar is enough for the browser to complete it. Stay with one of the two addresses, because browsers keep unsent chat drafts per address.
 
 The HTML, CSS and JS in `static/` are embedded in the binary with `include_str!`. After editing anything in `static/`, rebuild.
 
@@ -65,6 +67,7 @@ The HTML, CSS and JS in `static/` are embedded in the binary with `include_str!`
 | `--port <port>` | `3847` | TCP port. |
 | `--db <path>` | see below | SQLite database file. Overrides `TEACHER_ARISTOTLE_DB`. |
 | `--no-backup` | backups on | Disable automatic backups. |
+| `--open` | off | Open the app in the default browser after starting. |
 | `-h`, `--help` | | Print usage and exit. |
 | `-V`, `--version` | | Print version and exit. |
 

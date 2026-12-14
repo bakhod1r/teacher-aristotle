@@ -193,12 +193,13 @@ fi
 if [ "$SKILL_ONLY" = 0 ]; then
   say ""
   case ":$PATH:" in
-    *":$PREFIX/bin:"*) say "Start it with:  $BIN_NAME" ;;
+    *":$PREFIX/bin:"*) say "Start it with:  $BIN_NAME --open" ;;
     *)
-      say "Start it with:  $PREFIX/bin/$BIN_NAME"
+      say "Start it with:  $PREFIX/bin/$BIN_NAME --open"
       say "To run it by name, add $PREFIX/bin to your PATH."
       ;;
   esac
-  say "Then open http://127.0.0.1:3847"
+  say "Add --open and it opens the page in your browser: http://teacher-aristotle.localhost:3847"
+  say "After the first visit, typing 'teacher' in the address bar brings it back."
   say "An already running copy keeps the old version until you restart it."
 fi
