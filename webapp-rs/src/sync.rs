@@ -332,7 +332,8 @@ fn course_markdown(doc: &Value) -> String {
                 s.push_str(&format!(
                     "\n**{who}** ({})\n\n{}\n",
                     short_time(m["created_at"].as_str().unwrap_or("")),
-                    m["content"].as_str().unwrap_or("").trim(),
+                    // Quoted, so headings inside a reply do not break the page outline.
+                    m["content"].as_str().unwrap_or("").trim().lines().map(|l| format!("> {l}").trim_end().to_string()).collect::<Vec<_>>().join("\n"),
                 ));
             }
         }
@@ -698,7 +699,7 @@ mod tests {
         let page = fs::read_to_string(repo.join("courses/sync-alpha.md")).unwrap();
         assert!(page.starts_with("# Sync Alpha\n"), "{page}");
         assert!(page.contains("| 1.1 | One |") && page.contains("| 1.1 | a gap | open |"), "{page}");
-        assert!(page.contains("- **term**: meaning") && page.contains("**You** (") && page.contains("\nhello\n"), "{page}");
+        assert!(page.contains("- **term**: meaning") && page.contains("**You** (") && page.contains("\n> hello\n"), "{page}");
         let readme = fs::read_to_string(repo.join("README.md")).unwrap();
         assert!(readme.contains("| [Sync Alpha](courses/sync-alpha.md) |") && readme.contains("courses/sync-beta.md"), "{readme}");
 
