@@ -735,6 +735,28 @@
           <p id="data-error" class="helper-text hidden" role="alert"></p>
           <div id="data-list" class="data-list" aria-live="polite"></div>
         </section>
+        <section class="settings-group" aria-labelledby="sync-title">
+          <div class="settings-group-head">
+            <h3 id="sync-title" class="settings-group-title">Git sync</h3>
+            <p class="field-hint">Push a readable copy of your courses and progress to a private Git repository, every hour when something changed. API keys are never included.</p>
+          </div>
+          <div class="sync-url-row">
+            <label class="sr-only" for="sync-url">Repository URL</label>
+            <input id="sync-url" type="text" inputmode="url" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="https://github.com/you/your-private-repo.git" />
+            <button id="btn-sync-save" class="btn btn-secondary btn-sm" type="button" disabled>Save</button>
+          </div>
+          <label class="sync-auto" for="sync-enabled">
+            <input id="sync-enabled" type="checkbox" />
+            <span>Sync automatically every hour</span>
+          </label>
+          <p id="sync-status" class="data-status" aria-live="polite"></p>
+          <p id="sync-error" class="helper-text hidden" role="alert"></p>
+          <div class="data-actions">
+            <button id="btn-sync-now" class="btn btn-primary btn-sm" type="button">Sync now</button>
+            <button id="btn-sync-restore" class="btn btn-secondary btn-sm" type="button">Restore from Git</button>
+          </div>
+          <p class="field-hint">Only use a private repository: chat messages and scores are stored as plain JSON.</p>
+        </section>
         <div class="modal-footer">
           <button class="btn btn-ghost" type="button" data-close="modal-settings">Close</button>
         </div>

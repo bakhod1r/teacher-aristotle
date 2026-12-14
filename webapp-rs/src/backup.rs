@@ -259,7 +259,7 @@ pub fn restore(db: &AristotleDB, name: &str) -> Result<(String, i64), BackupErro
 
 // ---------- Export ----------
 
-fn rows_json(conn: &Connection, sql: &str, p: &[&dyn rusqlite::ToSql]) -> Vec<Value> {
+pub(crate) fn rows_json(conn: &Connection, sql: &str, p: &[&dyn rusqlite::ToSql]) -> Vec<Value> {
     let Ok(mut stmt) = conn.prepare(sql) else { return Vec::new() };
     let cols: Vec<String> = stmt.column_names().iter().map(|s| (*s).to_string()).collect();
     let Ok(rows) = stmt.query_map(p, |r| {

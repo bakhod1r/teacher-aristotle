@@ -116,6 +116,16 @@ Settings -> Data -> Export JSON downloads `teacher-aristotle-export-YYYY-MM-DD.j
 3. On the new machine, place it at `~/.teacher-aristotle/aristotle.db`, or point to it with `--db`.
 4. Start the app.
 
+### Git sync
+
+Settings -> Data -> Git sync pushes a readable copy of the data to a Git repository of your own. The working clone is `sync-repo/` next to the database. Each course is one file under `courses/`, with `goals.json`, `habits.json`, `pomodoro.json`, `prefs.json` and `meta.json` beside them. API keys and other settings are never written.
+
+- The app runs `git` itself, so `git` must be installed and able to push without a prompt (a credential helper such as `gh auth setup-git`, or an SSH key).
+- With "Sync automatically every hour" on, a run happens one minute after start and then hourly. A run with no changes makes no commit. `--no-backup` turns the automatic runs off.
+- Use a private repository: chat messages and scores are plain JSON. A public github.com repository is refused.
+- On another machine, set the same URL and choose "Restore from Git". It takes a `pre-restore` backup, then replaces all courses and progress with the copy from the repository. Provider settings and API keys on that machine stay as they are.
+- A repository that already holds data from another machine is not overwritten: the app asks you to restore first. Two machines syncing in turn must restore before they push.
+
 ## Security model
 
 This is a single-user tool with no authentication. By default it listens on `127.0.0.1` only.

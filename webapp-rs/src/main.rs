@@ -1,6 +1,7 @@
 mod ai;
 mod backup;
 mod db;
+mod sync;
 
 use crate::ai::{
     ChatTurn, DiagAnswer, OutlineOpts, build_thread_history, build_tutor_system_prompt, call_llm, chat_stats_line, generate_diagnostic_questions, generate_topic_questions,
@@ -32,6 +33,8 @@ struct AppState {
     db: AristotleDB,
     auto_backup: bool,
     http: Client,
+    /// Held for the whole of a Git sync or restore, so only one runs at a time.
+    sync_lock: tokio::sync::Mutex<()>,
 }
 
 type SharedState = Arc<AppState>;
@@ -1218,7 +1221,22 @@ async fn main() {
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("HTTP client"),
+        sync_lock: tokio::sync::Mutex::new(()),
     });
+
+    if cfg.backup {
+        // Git sync: one minute after start, then every hour. A run without changes makes no commit.
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            loop {
+                if st.db.get_setting("sync_enabled", "0") == "1" && !st.db.get_setting("sync_remote_url", "").is_empty() {
+                    let _ = sync_once(&st).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
+        });
+    }
 
     if cfg.backup {
         let st = state.clone();
@@ -1283,12 +1301,126 @@ async fn main() {
         .route("/api/backups/{name}", delete(api_backups_delete))
         .route("/api/backups/{name}/download", get(api_backups_download))
         .route("/api/export.json", get(api_export_json))
+        .route("/api/sync", get(api_sync_status))
+        .route("/api/sync/config", post(api_sync_config))
+        .route("/api/sync/run", post(api_sync_run))
+        .route("/api/sync/restore", post(api_sync_restore))
         .layer(middleware::from_fn_with_state(Arc::new(host.clone()), local_guard))
         .with_state(state);
 
     println!("[aristotle-rs] URL: http://{addr}");
     if let Err(e) = axum::serve(listener, app).await {
         die(&format!("server error: {e}"), 1);
+    }
+}
+
+// ---------- Git sync ----------
+
+async fn sync_status_json(st: &SharedState) -> Value {
+    let get = |k: &str| {
+        let v = st.db.get_setting(k, "");
+        if v.is_empty() { Value::Null } else { json!(v) }
+    };
+    json!({
+        "enabled": st.db.get_setting("sync_enabled", "0") == "1",
+        "remote_url": st.db.get_setting("sync_remote_url", ""),
+        "running": st.sync_lock.try_lock().is_err(),
+        "last_at": get("sync_last_at"),
+        "last_status": get("sync_last_status"),
+        "last_error": get("sync_last_error"),
+        "last_commit": get("sync_last_commit"),
+        "dir": sync::sync_dir(&st.db.db_path).display().to_string(),
+        "git_available": sync::git_available().await,
+        "interval_minutes": 60,
+    })
+}
+
+/// A github.com repository that answers an anonymous API request is public: refuse to push to it.
+async fn remote_is_public(st: &SharedState, remote: &str) -> bool {
+    let Some((owner, repo)) = sync::github_repo(remote) else { return false };
+    let url = format!("https://api.github.com/repos/{owner}/{repo}");
+    let req = st.http.get(url).header("User-Agent", "teacher-aristotle").timeout(std::time::Duration::from_secs(10));
+    matches!(req.send().await, Ok(r) if r.status().is_success())
+}
+
+/// One guarded sync run; records the outcome in settings. Err = (status, message).
+async fn sync_once(st: &SharedState) -> Result<(), (StatusCode, String)> {
+    let remote = st.db.get_setting("sync_remote_url", "");
+    if remote.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Set a repository URL first".into()));
+    }
+    let Ok(_guard) = st.sync_lock.try_lock() else {
+        return Err((StatusCode::CONFLICT, "A sync is already running".into()));
+    };
+    let result = if remote_is_public(st, &remote).await {
+        Err("This repository is public. Use a private repository for your learning data.".to_string())
+    } else {
+        sync::run(&st.db, &sync::sync_dir(&st.db.db_path), &remote).await
+    };
+    let _ = st.db.set_setting("sync_last_at", &db::now_iso());
+    match result {
+        Ok(outcome) => {
+            let (status, commit) = match outcome {
+                sync::Outcome::Pushed(c) => ("ok", c),
+                sync::Outcome::UpToDate(c) => ("up_to_date", c.unwrap_or_default()),
+            };
+            let _ = st.db.set_setting("sync_last_status", status);
+            let _ = st.db.set_setting("sync_last_error", "");
+            let _ = st.db.set_setting("sync_last_commit", &commit);
+            if status == "ok" {
+                println!("[aristotle-rs] Git sync: pushed {commit}");
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = st.db.set_setting("sync_last_status", "error");
+            let _ = st.db.set_setting("sync_last_error", &e);
+            eprintln!("[aristotle-rs] warning: git sync failed: {e}");
+            Err((StatusCode::BAD_GATEWAY, e))
+        }
+    }
+}
+
+async fn api_sync_status(State(st): State<SharedState>) -> Json<Value> {
+    Json(sync_status_json(&st).await)
+}
+
+async fn api_sync_config(State(st): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let url = body.get("remote_url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let enabled = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    if url.is_empty() {
+        if enabled {
+            return err_resp(StatusCode::BAD_REQUEST, "Set a repository URL before turning sync on");
+        }
+    } else if let Err(e) = sync::validate_remote(&url) {
+        return err_resp(StatusCode::BAD_REQUEST, e);
+    }
+    let _ = st.db.set_setting("sync_remote_url", &url);
+    let _ = st.db.set_setting("sync_enabled", if enabled { "1" } else { "0" });
+    Json(sync_status_json(&st).await).into_response()
+}
+
+async fn api_sync_run(State(st): State<SharedState>) -> Response {
+    match sync_once(&st).await {
+        // A failed run is still reported through the status object (last_status = "error").
+        Ok(()) | Err((StatusCode::BAD_GATEWAY, _)) => Json(sync_status_json(&st).await).into_response(),
+        Err((code, msg)) => err_resp(code, msg),
+    }
+}
+
+async fn api_sync_restore(State(st): State<SharedState>) -> Response {
+    let remote = st.db.get_setting("sync_remote_url", "");
+    if remote.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Set a repository URL first");
+    }
+    let Ok(_guard) = st.sync_lock.try_lock() else {
+        return err_resp(StatusCode::CONFLICT, "A sync is already running");
+    };
+    match sync::restore(&st.db, &sync::sync_dir(&st.db.db_path), &remote).await {
+        Ok((safety, courses, commit)) => {
+            Json(json!({ "ok": true, "courses": courses, "safety_backup": safety, "commit": commit })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 

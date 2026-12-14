@@ -2481,9 +2481,125 @@ function setDataBusy(on) {
   pane.setAttribute("aria-busy", on ? "true" : "false");
   pane.querySelectorAll("button").forEach((b) => { b.disabled = on; });
   $("modal-settings").dataset.busy = on ? "1" : "0";
+  if (!on) renderSync();
+}
+
+// ---------- Git sync (Settings -> Data) ----------
+
+const syncUi = { data: null, error: "" }; // error: message of the last failed action in this block
+
+function setSyncError(msg) {
+  const el = $("sync-error");
+  el.textContent = msg || "";
+  el.classList.toggle("hidden", !msg);
+}
+
+function syncDirty() {
+  const d = syncUi.data;
+  if (!d) return false;
+  return $("sync-url").value.trim() !== (d.remote_url || "") || $("sync-enabled").checked !== Boolean(d.enabled);
+}
+
+function renderSync() {
+  const d = syncUi.data;
+  const status = $("sync-status");
+  if (!d) {
+    status.textContent = "";
+    return;
+  }
+  const noGit = !d.git_available;
+  const hasUrl = Boolean(d.remote_url);
+  let text = "Never synced";
+  if (noGit) text = "Git is not installed on this machine";
+  else if (d.last_at) {
+    const when = `${fmtBackupRel(d.last_at)} \u00b7 ${fmtBackupAbs(d.last_at)}`;
+    const commit = d.last_commit ? ` \u00b7 commit ${d.last_commit}` : "";
+    if (d.last_status === "error") text = `Last sync failed ${when}`;
+    else if (d.last_status === "up_to_date") text = `Up to date \u00b7 checked ${when}${commit}`;
+    else text = `Last sync: ${when}${commit}`;
+  }
+  status.textContent = text;
+  setSyncError(syncUi.error || (d.last_status === "error" ? d.last_error || "Sync failed" : ""));
+  const busy = backupsUi.busy;
+  $("sync-url").disabled = noGit || busy;
+  $("sync-enabled").disabled = noGit || busy;
+  $("btn-sync-save").disabled = noGit || busy || !syncDirty();
+  $("btn-sync-now").disabled = noGit || busy || !hasUrl;
+  $("btn-sync-restore").disabled = noGit || busy || !hasUrl;
+}
+
+function applySync(d) {
+  syncUi.data = d;
+  $("sync-url").value = d.remote_url || "";
+  $("sync-enabled").checked = Boolean(d.enabled);
+  renderSync();
+}
+
+async function loadSync() {
+  try {
+    applySync(await api("/api/sync"));
+  } catch (err) {
+    $("sync-status").textContent = "";
+    setSyncError(`Could not load the sync status: ${err.message}`);
+  }
+}
+
+// Runs a sync action under the pane's busy guard, with its errors shown in the sync block.
+async function syncRun(fn) {
+  if (backupsUi.busy) return;
+  syncUi.error = "";
+  setDataBusy(true);
+  setSyncError("");
+  try {
+    await fn();
+  } catch (err) {
+    syncUi.error = err.message;
+  } finally {
+    setDataBusy(false);
+  }
+}
+
+function bindSyncEvents() {
+  $("sync-url").addEventListener("input", renderSync);
+  $("sync-enabled").addEventListener("change", renderSync);
+  $("btn-sync-save").addEventListener("click", () =>
+    syncRun(async () => {
+      const body = { remote_url: $("sync-url").value.trim(), enabled: $("sync-enabled").checked };
+      applySync(await api("/api/sync/config", { method: "POST", body: JSON.stringify(body) }));
+      showToast("Sync settings saved");
+    }),
+  );
+  $("btn-sync-now").addEventListener("click", () => {
+    const btn = $("btn-sync-now");
+    btn.textContent = "Syncing\u2026";
+    syncRun(async () => {
+      try {
+        const d = await api("/api/sync/run", { method: "POST", body: "{}" });
+        applySync(d);
+        if (d.last_status === "ok") showToast("Synced");
+        else if (d.last_status === "up_to_date") showToast("Already up to date");
+      } catch (err) {
+        if (err.status === 409) showToast("A sync is already running");
+        else throw err;
+      }
+    }).finally(() => {
+      btn.textContent = "Sync now";
+    });
+  });
+  $("btn-sync-restore").addEventListener("click", () => {
+    if (!confirm("Replace all current courses and progress with the copy in the Git repository? A safety backup of the current state is made first.")) return;
+    syncRun(async () => {
+      const res = await api("/api/sync/restore", { method: "POST", body: "{}" });
+      backupsUi.data = null;
+      resetAfterRestore();
+      showToast(`Restored from Git \u2014 ${res.courses ?? 0} courses`);
+      await Promise.all([prefs.load().then((ok) => { if (ok) reapplyAllPrefs(); }), loadDashboard().catch((e) => showToast(e.message, true))]);
+    });
+  });
 }
 
 async function loadBackups() {
+  loadSync();
   if (backupsUi.loading) return;
   backupsUi.loading = true;
   const list = $("data-list");
@@ -3978,6 +4094,7 @@ function bindEvents() {
   $("btn-dash-onboard").addEventListener("click", openOnboardingModal);
   $("btn-export-anki").addEventListener("click", downloadAnkiCsv);
   bindDataEvents();
+  bindSyncEvents();
 
   bindDiagnosticEvents();
 
