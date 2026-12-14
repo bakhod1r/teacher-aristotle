@@ -442,8 +442,34 @@ impl AristotleDB {
             conn: Mutex::new(conn),
         };
         db.init_schema()?;
+        db.migrate_zero_start();
         harden_db_files(&db.db_path);
         Ok(db)
+    }
+
+    /// One-time data migration: units used to start at 10%. Units nobody has answered yet
+    /// (still 10, no flags, no review date, no recorded answer) move to 0, as do the matching
+    /// placeholder module scores. Guarded by a settings flag so it never runs twice.
+    pub(crate) fn migrate_zero_start(&self) {
+        if self.get_setting("migration_zero_start", "") == "1" {
+            return;
+        }
+        let Ok(conn) = self.conn.lock() else { return };
+        let res = conn.execute_batch(
+            "BEGIN;
+             UPDATE units SET score = 0
+              WHERE score = 10 AND wrong_count = 0 AND apply_ok = 0 AND offfocus_ok = 0 AND edge_ok = 0 AND teach_ok = 0
+                AND interval_days IS NULL AND due_date IS NULL
+                AND id NOT IN (SELECT unit_id FROM score_events);
+             UPDATE modules SET diag_score = 0 WHERE diag_score = 10;
+             INSERT INTO settings(key, value) VALUES ('migration_zero_start', '1')
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+             COMMIT;",
+        );
+        if let Err(e) = res {
+            let _ = conn.execute_batch("ROLLBACK;");
+            eprintln!("[aristotle-rs] warning: zero-start migration failed: {e}");
+        }
     }
 
     pub(crate) fn init_schema(&self) -> Result<(), String> {
@@ -490,7 +516,7 @@ impl AristotleDB {
                 module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
                 unit_code TEXT NOT NULL,
                 name TEXT NOT NULL,
-                score INTEGER DEFAULT 10,
+                score INTEGER DEFAULT 0,
                 interval_days INTEGER DEFAULT NULL,
                 due_date TEXT DEFAULT NULL,
                 wrong_count INTEGER DEFAULT 0,
@@ -949,7 +975,7 @@ impl AristotleDB {
                     if first_unit.is_none() {
                         first_unit = Some(ucode.clone());
                     }
-                    let sc = u.score.or(m.diag).unwrap_or(10);
+                    let sc = u.score.or(m.diag).unwrap_or(0);
                     conn.execute(
                         "INSERT INTO units(course_id, module_id, unit_code, name, score) VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![cid, mid, ucode, u.name.trim(), sc],
@@ -1000,7 +1026,7 @@ impl AristotleDB {
             .map_err(db_err)?;
             let mid = conn.last_insert_rowid();
             for (uidx, u) in m.units.iter().enumerate() {
-                let sc = u.score.or(m.diag).unwrap_or(10);
+                let sc = u.score.or(m.diag).unwrap_or(0);
                 conn.execute(
                     "INSERT INTO units(course_id, module_id, unit_code, name, score) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![cid, mid, format!("{no}.{}", uidx + 1), u.name.trim(), sc],
@@ -1533,7 +1559,7 @@ impl AristotleDB {
             if existing > 0 {
                 return Err(MODULE_HAS_UNITS.to_string());
             }
-            let base = diag.unwrap_or(10);
+            let base = diag.unwrap_or(0);
             let mut first_code: Option<String> = None;
             for (idx, uname) in unit_names.iter().enumerate() {
                 let ucode = format!("{module_no}.{}", existing + idx as i64 + 1);
@@ -3906,5 +3932,31 @@ mod tests {
         say(&db, &slug, "user", "x", Some(u));
         let ex = crate::backup::export_all(&db).unwrap();
         assert_eq!(ex["courses"][0]["messages"][0]["unit_id"], u);
+    }
+
+    #[test]
+    fn zero_start_migration_resets_only_untouched_units() {
+        let db = temp_db();
+        let seeds = vec![ModuleSeed { name: "M".into(), diag: Some(10), units: vec![
+            UnitSeed { name: "untouched".into(), score: Some(10) },
+            UnitSeed { name: "answered".into(), score: Some(10) },
+            UnitSeed { name: "placed".into(), score: Some(45) },
+        ] }];
+        let c = db.create_course("Zero", "", 80, "balanced", 45, None, &seeds).unwrap();
+        let slug = c["slug"].as_str().unwrap();
+        db.record_answer(slug, "1.2", "wrong", "check", "n", Some("g"), None).unwrap();
+        db.record_answer(slug, "1.2", "correct", "check", "n", None, None).unwrap();
+        db.set_setting("migration_zero_start", "0").unwrap();
+        db.migrate_zero_start();
+        let d = db.get_course_detail(slug).unwrap();
+        let scores: Vec<i64> = d["modules"][0]["units"].as_array().unwrap().iter().map(|u| u["score"].as_i64().unwrap()).collect();
+        assert_eq!(scores[0], 0);
+        assert_eq!(scores[2], 45);
+        let answered = scores[1];
+        assert_eq!(d["modules"][0]["diag_score"], 0);
+        // Flag set: a later unit that legitimately reaches 10 is left alone.
+        db.migrate_zero_start();
+        let d2 = db.get_course_detail(slug).unwrap();
+        assert_eq!(d2["modules"][0]["units"][1]["score"].as_i64().unwrap(), answered);
     }
 }

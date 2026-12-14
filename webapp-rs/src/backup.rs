@@ -253,6 +253,7 @@ pub fn restore(db: &AristotleDB, name: &str) -> Result<(String, i64), BackupErro
     })??;
     drop(src);
     db.init_schema()?;
+    db.migrate_zero_start();
     let courses = db.with_conn(|c| c.query_row("SELECT COUNT(*) FROM courses", [], |r| r.get::<_, i64>(0)).unwrap_or(0))?;
     Ok((safety, courses))
 }

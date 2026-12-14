@@ -812,11 +812,11 @@ pub fn fallback_course_modules(topic: &str) -> Vec<ModuleSeed> {
     vec![
         ModuleSeed {
             name: format!("Foundations of {topic}"),
-            diag: Some(10),
+            diag: Some(0),
             units: vec![
-                UnitSeed { name: "Core mental model & terminology".into(), score: Some(10) },
-                UnitSeed { name: "How it works step by step".into(), score: Some(10) },
-                UnitSeed { name: "Common misconceptions & edge cases".into(), score: Some(10) },
+                UnitSeed { name: "Core mental model & terminology".into(), score: Some(0) },
+                UnitSeed { name: "How it works step by step".into(), score: Some(0) },
+                UnitSeed { name: "Common misconceptions & edge cases".into(), score: Some(0) },
             ],
         },
         ModuleSeed { name: "Core Mechanics & Patterns".into(), diag: None, units: vec![] },
@@ -851,14 +851,14 @@ pub fn parse_outline_modules(parsed: &Value, units_everywhere: bool) -> Option<V
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .take(cap)
-                        .map(|s| UnitSeed { name: s.to_string(), score: Some(10) })
+                        .map(|s| UnitSeed { name: s.to_string(), score: Some(0) })
                         .collect()
                 })
                 .unwrap_or_default()
         } else {
             vec![]
         };
-        out.push(ModuleSeed { name, diag: if idx == 0 { Some(10) } else { None }, units });
+        out.push(ModuleSeed { name, diag: if idx == 0 { Some(0) } else { None }, units });
     }
     Some(out)
 }
@@ -1030,7 +1030,7 @@ Return ONLY valid JSON:
                                             uarr.iter()
                                                 .take(5)
                                                 .filter_map(|u| u.as_str())
-                                                .map(|s| UnitSeed { name: s.to_string(), score: Some(10) })
+                                                .map(|s| UnitSeed { name: s.to_string(), score: Some(0) })
                                                 .collect()
                                         })
                                         .unwrap_or_default()
@@ -1039,7 +1039,7 @@ Return ONLY valid JSON:
                                 };
                                 mods.push(ModuleSeed {
                                     name: mname,
-                                    diag: if idx == 0 { Some(10) } else { None },
+                                    diag: if idx == 0 { Some(0) } else { None },
                                     units,
                                 });
                             }
@@ -1252,14 +1252,14 @@ pub fn outline_to_seeds(outline: &Value, fallback_topic: &str) -> Vec<ModuleSeed
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .take(4)
-                            .map(|s| UnitSeed { name: s.to_string(), score: Some(10) })
+                            .map(|s| UnitSeed { name: s.to_string(), score: Some(0) })
                             .collect()
                     })
                     .unwrap_or_default()
             } else {
                 vec![]
             };
-            out.push(ModuleSeed { name: name.to_string(), diag: if first { Some(10) } else { None }, units });
+            out.push(ModuleSeed { name: name.to_string(), diag: if first { Some(0) } else { None }, units });
         }
     }
     if out.is_empty() { fallback_course_modules(fallback_topic) } else { out }
@@ -1587,17 +1587,17 @@ pub fn parse_topic_plan(raw: &str, answers: &[DiagAnswer]) -> Option<TopicPlan> 
     Some(TopicPlan { level: level.into(), summary, grades, modules })
 }
 
-/// Planned modules -> seeds: `diag` = known clamped to 0-100 but at least 10; every unit
-/// scores `min(known, 59)` clamped to 10-59.
+/// Planned modules -> seeds: `diag` = known clamped to 0-100; every unit
+/// scores `min(known, 59)`, so an unseen unit starts at 0.
 pub fn plan_to_seeds(modules: &[PlannedModule]) -> Vec<ModuleSeed> {
     modules
         .iter()
         .map(|m| {
             let known = m.known.clamp(0, 100);
-            let unit_score = known.min(59).clamp(10, 59);
+            let unit_score = known.min(59).clamp(0, 59);
             ModuleSeed {
                 name: m.name.clone(),
-                diag: Some(known.max(10)),
+                diag: Some(known),
                 units: m.units.iter().map(|u| UnitSeed { name: u.clone(), score: Some(unit_score) }).collect(),
             }
         })
@@ -1756,7 +1756,7 @@ mod tests {
         assert_eq!(g[0].focus_title, "A");
         assert_eq!(g[1].outline.len(), 2);
         assert_eq!(g[1].outline[0].units.len(), 4);
-        assert_eq!(g[1].outline[0].diag, Some(10));
+        assert_eq!(g[1].outline[0].diag, Some(0));
         assert!(g[1].outline[1].units.is_empty() && g[1].outline[1].diag.is_none());
         // module 3 missing from reply -> template grade (skipped => 10)
         assert_eq!(g[2].score, 10);
@@ -1877,8 +1877,8 @@ mod tests {
         let seeds = plan_to_seeds(&mods);
         assert_eq!(seeds[0].diag, Some(90));
         assert_eq!(seeds[0].units[0].score, Some(59));
-        assert_eq!(seeds[1].diag, Some(10));
-        assert_eq!(seeds[1].units[0].score, Some(10));
+        assert_eq!(seeds[1].diag, Some(0));
+        assert_eq!(seeds[1].units[0].score, Some(0));
         assert_eq!(seeds[2].diag, Some(30));
         assert_eq!(crate::db::pick_focus_unit(&seeds), Some("2.1".into()));
         let plan = TopicPlan { level: "beginner".into(), summary: String::new(), grades: vec![], modules: mods };
@@ -1893,7 +1893,7 @@ mod tests {
         let all = parse_outline_modules(&v, true).unwrap();
         assert_eq!(all[0].units.len(), 4);
         assert_eq!(all[1].units.len(), 3);
-        assert_eq!(all[0].diag, Some(10));
+        assert_eq!(all[0].diag, Some(0));
         let first_only = parse_outline_modules(&v, false).unwrap();
         assert_eq!(first_only[0].units.len(), 5);
         assert!(first_only[1].units.is_empty());

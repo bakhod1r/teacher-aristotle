@@ -516,9 +516,10 @@ mod tests {
         db.record_answer("sync-alpha", "1.2", "correct", "check", "ok", None, None).unwrap();
         assert!(matches!(run(db, &repo, &remote).await.unwrap(), Outcome::Pushed(_)));
         let out = std::process::Command::new("git").args(["--git-dir", &remote, "show", "--name-only", "--format=", "main"]).output().unwrap();
-        let mut changed: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
-        changed.sort();
-        assert_eq!(changed, vec!["courses/sync-alpha.json", "meta.json"]);
+        let changed: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+        // meta.json is absent when both syncs fall in the same second (its content is then identical).
+        assert!(changed.contains(&"courses/sync-alpha.json".to_string()));
+        assert!(changed.iter().all(|f| f == "courses/sync-alpha.json" || f == "meta.json"), "{changed:?}");
 
         db.delete_course("sync-beta").unwrap();
         run(db, &repo, &remote).await.unwrap();
