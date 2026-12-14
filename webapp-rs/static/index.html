@@ -1,0 +1,899 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%237C3AED'/%3E%3Cpath d='M16 9 6 14l10 5 10-5-10-5Zm-6 8.5V21c0 1.4 2.7 3 6 3s6-1.6 6-3v-3.5l-6 3-6-3Z' fill='%23fff'/%3E%3C/svg%3E" />
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Teacher Aristotle — Mastery Learning Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Mobile Sidebar Backdrop -->
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
+
+    <!-- Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Primary Navigation">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 10v6M2 10l10-5 10 5-10 5z"/>
+            <path d="M6 12v5c3 3 9 3 12 0v-5"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">Teacher Aristotle</span>
+          <span class="brand-sub">Rust &middot; SQLite Studio</span>
+        </div>
+      </div>
+
+      <button id="btn-new-course" class="btn btn-primary btn-full" type="button">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="12" y1="5" x2="12" y2="19"></line>
+          <line x1="5" y1="12" x2="19" y2="12"></line>
+        </svg>
+        <span>New Course / Goal</span>
+      </button>
+
+      <nav class="nav-group" aria-label="Views">
+        <button id="nav-dashboard" class="nav-item active" type="button" data-view="dashboard">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+            <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+            <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+            <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+          </svg>
+          <span>Dashboard</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-section-label">
+        <span>Courses</span>
+        <span id="sidebar-course-count" class="count-pill">0</span>
+      </div>
+      <div id="sidebar-courses" class="sidebar-courses" role="list"></div>
+
+      <div class="sidebar-footer">
+        <button id="provider-status-pill" class="provider-pill" type="button" aria-label="Configure AI Provider">
+          <span class="status-dot" id="provider-dot"></span>
+          <span id="provider-label" class="provider-pill-label">Checking AI...</span>
+          <svg class="provider-pill-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="9 18 15 12 9 6"></polyline>
+          </svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-area">
+      <!-- Unified Minimal Top Header -->
+      <header class="app-header">
+        <div class="app-header-left">
+          <button id="btn-sidebar-toggle" class="icon-btn header-icon-btn sidebar-toggle-btn" type="button" title="Toggle sidebar" aria-label="Toggle sidebar">
+            <span class="toggle-bars" aria-hidden="true">
+              <span></span>
+              <span></span>
+              <span></span>
+            </span>
+          </button>
+          <div class="header-crumb">
+            <span id="header-context-title" class="header-title">Dashboard</span>
+            <span id="header-context-badge" class="pct-badge hidden">0%</span>
+          </div>
+        </div>
+
+        <div class="app-header-right">
+          <button id="btn-header-new" class="btn btn-primary btn-sm" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+            </svg>
+            <span>New</span>
+          </button>
+          <button id="nav-settings" class="icon-btn header-icon-btn" type="button" title="Settings (Themes, AI Providers, Models)" aria-label="Open Settings">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- VIEW: DASHBOARD -->
+      <section id="view-dashboard" class="view">
+        <div class="page-header">
+          <div>
+            <h1>Learning Command Center</h1>
+            <p class="subtitle">Track multiple courses side by side, close knowledge gaps, and build durable mastery.</p>
+          </div>
+          <div class="header-actions">
+            <button id="btn-dash-onboard" class="btn btn-secondary" type="button">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"></path>
+                <path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"></path>
+              </svg>
+              <span>Adaptive Setup</span>
+            </button>
+            <button id="btn-dash-goal" class="btn btn-secondary" type="button">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <circle cx="12" cy="12" r="10"></circle>
+                <circle cx="12" cy="12" r="6"></circle>
+                <circle cx="12" cy="12" r="2"></circle>
+              </svg>
+              <span>Generate From Goal</span>
+            </button>
+            <button id="btn-dash-course" class="btn btn-primary" type="button">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                <line x1="12" y1="5" x2="12" y2="19"></line>
+                <line x1="5" y1="12" x2="19" y2="12"></line>
+              </svg>
+              <span>Add Course</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- KPI Strip -->
+        <div class="kpi-grid">
+          <div class="kpi-card kpi-highlight">
+            <div class="kpi-ring-wrap">
+              <svg class="progress-ring" viewBox="0 0 64 64" width="60" height="60" aria-hidden="true">
+                <circle class="ring-track" cx="32" cy="32" r="26"></circle>
+                <circle id="kpi-ring-fill" class="ring-fill" cx="32" cy="32" r="26" stroke-dasharray="163.36" stroke-dashoffset="163.36"></circle>
+              </svg>
+              <span id="kpi-overall" class="kpi-ring-text">0%</span>
+            </div>
+            <div>
+              <div class="kpi-label">Overall Mastery</div>
+              <div class="kpi-sub" id="kpi-mastered-sub">0 of 0 at target</div>
+            </div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-icon kpi-icon-violet" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+                <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+              </svg>
+            </div>
+            <div>
+              <div class="kpi-value" id="kpi-courses">0</div>
+              <div class="kpi-label">Active Courses</div>
+            </div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-icon kpi-icon-cyan" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="10"></circle>
+                <polyline points="12 6 12 12 16 14"></polyline>
+              </svg>
+            </div>
+            <div>
+              <div class="kpi-value" id="kpi-due">0</div>
+              <div class="kpi-label">Reviews Due Today</div>
+            </div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-icon kpi-icon-rose" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+                <line x1="12" y1="9" x2="12" y2="13"></line>
+                <line x1="12" y1="17" x2="12.01" y2="17"></line>
+              </svg>
+            </div>
+            <div>
+              <div class="kpi-value" id="kpi-gaps">0</div>
+              <div class="kpi-label">Open Gaps</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Pomodoro & Daily Habit Tracker -->
+        <div class="productivity-grid">
+          <!-- Pomodoro Timer Card -->
+          <div class="prod-card pomodoro-card">
+            <div class="prod-card-head">
+              <div>
+                <h2>Pomodoro Focus</h2>
+                <p class="section-hint" id="pomo-today-stats">0 pomodoros &middot; 0 min today</p>
+              </div>
+              <div class="pomo-modes" role="group" aria-label="Pomodoro Duration">
+                <button class="pomo-mode-btn" type="button" data-pomo-mode="sprint" data-pomo-min="15">15m</button>
+                <button class="pomo-mode-btn active" type="button" data-pomo-mode="focus" data-pomo-min="25">25m</button>
+                <button class="pomo-mode-btn" type="button" data-pomo-mode="deep" data-pomo-min="90">90m</button>
+              </div>
+            </div>
+
+            <div class="pomo-body">
+              <div class="pomo-ring-wrap">
+                <svg class="progress-ring" viewBox="0 0 120 120" width="116" height="116" aria-hidden="true">
+                  <circle class="ring-track" cx="60" cy="60" r="52"></circle>
+                  <circle id="pomo-ring-fill" class="ring-fill" cx="60" cy="60" r="52" stroke-dasharray="326.73" stroke-dashoffset="0"></circle>
+                </svg>
+                <div class="pomo-clock-center">
+                  <span id="pomo-display" class="pomo-clock">25:00</span>
+                  <span id="pomo-mode-label" class="pomo-mode-sub">Focus</span>
+                </div>
+              </div>
+
+              <div class="pomo-actions">
+                <button id="btn-pomo-toggle" class="btn btn-primary" type="button">Start Focus</button>
+                <button id="btn-pomo-reset" class="btn btn-secondary" type="button">Reset</button>
+                <button id="btn-pomo-complete" class="btn btn-ghost btn-sm" type="button" title="Log 1 completed Pomodoro to SQLite">+1 Log</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Daily Habit Tracker Card -->
+          <div class="prod-card habit-card">
+            <div class="prod-card-head">
+              <div>
+                <h2>Daily Habit Tracker</h2>
+                <p class="section-hint" id="habit-summary">0 of 0 completed today</p>
+              </div>
+            </div>
+
+            <form id="habit-form" class="habit-add-form">
+              <input id="habit-title-input" type="text" placeholder="Add a daily study habit (e.g. Solve 2 LeetCode problems)..." required />
+              <button class="btn btn-primary btn-sm" type="submit">Add</button>
+            </form>
+
+            <div id="habits-list" class="habits-list"></div>
+          </div>
+        </div>
+
+        <!-- Study Activity Heatmap -->
+        <div class="prod-card heatmap-card" id="activity-card">
+          <div class="prod-card-head">
+            <div>
+              <h2>Study Activity</h2>
+              <p class="section-hint" id="activity-summary">Loading activity&hellip;</p>
+            </div>
+          </div>
+          <div id="activity-heatmap" class="heatmap-scroll" aria-live="polite"></div>
+          <div class="heatmap-legend" id="activity-legend" aria-hidden="true">
+            <span>Less</span>
+            <span class="heat-cell heat-l0"></span>
+            <span class="heat-cell heat-l1"></span>
+            <span class="heat-cell heat-l2"></span>
+            <span class="heat-cell heat-l3"></span>
+            <span class="heat-cell heat-l4"></span>
+            <span>More</span>
+          </div>
+        </div>
+
+        <!-- Learning Goals / Roadmaps -->
+        <div id="goals-section" class="section-block hidden">
+          <div class="section-header">
+            <h2>Active Goals &amp; Generated Roadmaps</h2>
+          </div>
+          <div id="goals-grid" class="goals-grid"></div>
+        </div>
+
+        <!-- Multi-Course Grid (Grouped by Category) -->
+        <div class="section-block">
+          <div class="section-header">
+            <h2>Courses by Category</h2>
+            <span class="section-hint">Nest sub-courses inside a course (e.g. System Design &rarr; Caching &rarr; Consistent Hashing)</span>
+          </div>
+          <div id="category-filter-bar" class="category-filter-bar" role="tablist" aria-label="Filter courses by category"></div>
+          <div id="courses-grid" class="courses-by-cat"></div>
+        </div>
+      </section>
+
+      <!-- VIEW: COURSE STUDIO -->
+      <section id="view-course" class="view hidden">
+        <div class="studio-topbar">
+          <div class="studio-title-wrap">
+            <button id="btn-back-dash" class="icon-btn" type="button" aria-label="Back to Dashboard">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="19" y1="12" x2="5" y2="12"></line>
+                <polyline points="12 19 5 12 12 5"></polyline>
+              </svg>
+            </button>
+            <div>
+              <nav id="course-breadcrumb" class="breadcrumb hidden" aria-label="Breadcrumb"></nav>
+              <div class="studio-title-row">
+                <h1 id="course-title">Course</h1>
+                <span id="course-pct-badge" class="pct-badge">0%</span>
+                <span id="course-level-badge" class="level-badge">Level 0</span>
+              </div>
+              <p id="course-meta" class="studio-meta"></p>
+            </div>
+          </div>
+
+          <div class="studio-controls">
+            <button id="btn-focus-toggle" class="toggle-pill" type="button" aria-pressed="false" title="Toggle Distraction-Free Focus Mode">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 3H5a2 2 0 0 0-2 2v3"></path>
+                <path d="M21 8V5a2 2 0 0 0-2-2h-3"></path>
+                <path d="M3 16v3a2 2 0 0 0 2 2h3"></path>
+                <path d="M16 21h3a2 2 0 0 0 2-2v-3"></path>
+              </svg>
+              <span>Focus</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="studio-grid">
+          <!-- Chat Column -->
+          <div class="chat-panel">
+            <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+
+            <div class="quick-prompts" aria-label="Quick tutor actions">
+              <button class="chip" type="button" data-prompt="Continue the current unit with a short concept and a check question.">Continue Unit</button>
+              <button class="chip" type="button" data-prompt="Quiz me with a hard apply question on the current unit.">Quiz Me</button>
+              <button class="chip" type="button" data-prompt="Explain this simpler using an everyday analogy.">Explain Simpler</button>
+              <button class="chip" type="button" data-prompt="Give me a teach-back prompt for the current unit.">Teach-back</button>
+              <button class="chip" type="button" data-prompt="Give me a concise summary of my progress, strong points, and weak points.">Summary</button>
+            </div>
+
+            <form id="chat-form" class="chat-composer">
+              <textarea id="chat-input" rows="2" placeholder="Answer the tutor's question or ask anything about this course... (Enter to send, Shift+Enter for newline)" required></textarea>
+              <button id="btn-send-chat" class="btn btn-primary" type="submit" aria-label="Send message">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="22" y1="2" x2="11" y2="13"></line>
+                  <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+                </svg>
+                <span>Send</span>
+              </button>
+            </form>
+          </div>
+
+          <!-- Draggable Resizer + Min/Max Handle -->
+          <div id="studio-resizer" class="studio-resizer" role="separator" aria-orientation="vertical" aria-label="Resize panel (drag or double-click to toggle)" tabindex="0" title="Drag to resize · Double-click to min/max">
+            <button id="btn-inspector-minmax" class="resizer-pill" type="button" title="Minimize / Maximize panel" aria-label="Minimize or maximize side panel">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 18 15 12 9 6"></polyline>
+              </svg>
+            </button>
+          </div>
+
+          <!-- Right Inspector Panel -->
+          <aside class="inspector-panel">
+            <div class="tabs" role="tablist">
+              <button class="tab active" type="button" role="tab" data-tab="map" aria-selected="true">Skill Map</button>
+              <button class="tab" type="button" role="tab" data-tab="gaps" aria-selected="false">Gaps &amp; Timer</button>
+              <button class="tab" type="button" role="tab" data-tab="terms" aria-selected="false">Terms</button>
+              <button class="tab" type="button" role="tab" data-tab="score" aria-selected="false">Score</button>
+            </div>
+
+            <div id="tab-map" class="tab-content active"></div>
+
+            <div id="tab-gaps" class="tab-content">
+              <div class="timer-card">
+                <div class="timer-header">
+                  <span>Session Focus Timer</span>
+                  <span id="timer-display" class="timer-clock">45:00</span>
+                </div>
+                <div class="timer-actions">
+                  <button id="btn-timer-toggle" class="btn btn-primary btn-sm" type="button">Start</button>
+                  <button id="btn-timer-reset" class="btn btn-ghost btn-sm" type="button">Reset</button>
+                </div>
+              </div>
+              <div id="gaps-list"></div>
+            </div>
+
+            <div id="tab-terms" class="tab-content">
+              <form id="term-form" class="mini-form">
+                <input id="term-input" type="text" placeholder="New term (e.g. Quorum)" required />
+                <input id="term-meaning" type="text" placeholder="Plain one-line meaning" required />
+                <button class="btn btn-primary btn-sm" type="submit">Save Term</button>
+              </form>
+              <div class="export-row">
+                <button id="btn-export-anki" class="btn btn-secondary btn-sm" type="button">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                    <polyline points="7 10 12 15 17 10"></polyline>
+                    <line x1="12" y1="15" x2="12" y2="3"></line>
+                  </svg>
+                  <span>Export to Anki (CSV)</span>
+                </button>
+                <p class="field-hint" id="export-anki-hint">Terms and open gaps. Anki: File &rarr; Import, comma-separated.</p>
+              </div>
+              <div id="terms-list" class="terms-list"></div>
+            </div>
+
+            <div id="tab-score" class="tab-content">
+              <p class="helper-text">Manually score the current focus unit (<strong id="score-focus-label">none</strong>) — all Teacher Aristotle caps &amp; spaced review rules apply automatically.</p>
+              <div class="score-grid">
+                <button class="score-btn score-good" type="button" data-result="correct" data-kind="check">+10 Correct (Check)</button>
+                <button class="score-btn score-good" type="button" data-result="correct" data-kind="apply">+10 Correct (Apply)</button>
+                <button class="score-btn score-great" type="button" data-result="fast" data-kind="apply">+20 Fast Path</button>
+                <button class="score-btn score-good" type="button" data-result="correct" data-kind="review">+10 Review Passed</button>
+                <button class="score-btn score-good" type="button" data-result="correct" data-kind="teachback">+10 Teach-back</button>
+                <button class="score-btn score-warn" type="button" data-result="hint" data-kind="check">+5 After Hint</button>
+                <button class="score-btn score-bad" type="button" data-result="wrong" data-kind="check">-10 Wrong (Open Gap)</button>
+                <button class="score-btn score-bad" type="button" data-result="tell" data-kind="check">-5 Just Tell Me</button>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL: ADAPTIVE SETUP (ONBOARDING) -->
+  <div id="modal-onboarding" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-onboarding-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="modal-onboarding-title">Adaptive Setup</h2>
+        <button class="icon-btn modal-close" type="button" data-close="modal-onboarding" id="btn-ob-close" aria-label="Close">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <form id="form-onboarding" class="modal-form" novalidate>
+        <div class="ob-progress" id="ob-dots" role="img" aria-label="Step 1 of 5">
+          <span class="ob-dot"></span><span class="ob-dot"></span><span class="ob-dot"></span><span class="ob-dot"></span><span class="ob-dot"></span>
+        </div>
+
+        <div class="ob-step" data-ob-step="1">
+          <div class="field">
+            <label for="ob-goal">What do you want to achieve?</label>
+            <textarea id="ob-goal" rows="4" maxlength="600" placeholder="e.g. Become a backend engineer who can design scalable systems"></textarea>
+            <span class="field-hint">Be specific. Your plan is built around this goal.</span>
+          </div>
+        </div>
+
+        <div class="ob-step hidden" data-ob-step="2">
+          <fieldset class="ob-fieldset">
+            <legend>Your current level</legend>
+            <div class="choice-grid">
+            <label class="choice-card">
+              <input class="ob-radio" type="radio" name="ob-level" value="beginner" checked />
+              <span class="choice-title">Beginner</span>
+              <span class="choice-desc">New to this. Start from the basics.</span>
+            </label>
+            <label class="choice-card">
+              <input class="ob-radio" type="radio" name="ob-level" value="intermediate" />
+              <span class="choice-title">Intermediate</span>
+              <span class="choice-desc">Know the basics. Fill gaps and go deeper.</span>
+            </label>
+            <label class="choice-card">
+              <input class="ob-radio" type="radio" name="ob-level" value="advanced" />
+              <span class="choice-title">Advanced</span>
+              <span class="choice-desc">Strong base. Edge cases and trade-offs.</span>
+            </label>
+            </div>
+          </fieldset>
+        </div>
+
+        <div class="ob-step hidden" data-ob-step="3">
+          <fieldset class="ob-fieldset">
+            <legend>Daily study time</legend>
+            <div class="choice-chips">
+              <label class="choice-chip"><input class="ob-radio" type="radio" name="ob-minutes" value="15" /><span>15 min</span></label>
+              <label class="choice-chip"><input class="ob-radio" type="radio" name="ob-minutes" value="30" checked /><span>30 min</span></label>
+              <label class="choice-chip"><input class="ob-radio" type="radio" name="ob-minutes" value="45" /><span>45 min</span></label>
+              <label class="choice-chip"><input class="ob-radio" type="radio" name="ob-minutes" value="60" /><span>60 min</span></label>
+              <label class="choice-chip"><input class="ob-radio" type="radio" name="ob-minutes" value="90" /><span>90 min</span></label>
+              <label class="choice-chip"><input class="ob-radio" type="radio" name="ob-minutes" value="120" /><span>120 min</span></label>
+            </div>
+            <span class="field-hint">Sets your session length and pomodoro preset.</span>
+          </fieldset>
+        </div>
+
+        <div class="ob-step hidden" data-ob-step="4">
+          <fieldset class="ob-fieldset">
+            <legend>Teaching style</legend>
+            <div class="choice-grid">
+            <label class="choice-card">
+              <input class="ob-radio" type="radio" name="ob-style" value="strict" />
+              <span class="choice-title">Strict</span>
+              <span class="choice-desc">Tough checks, no shortcuts, high bar.</span>
+            </label>
+            <label class="choice-card">
+              <input class="ob-radio" type="radio" name="ob-style" value="balanced" checked />
+              <span class="choice-title">Balanced</span>
+              <span class="choice-desc">Clear hints, firm standards.</span>
+            </label>
+            <label class="choice-card">
+              <input class="ob-radio" type="radio" name="ob-style" value="gentle" />
+              <span class="choice-title">Gentle</span>
+              <span class="choice-desc">Patient, encouraging, small steps.</span>
+            </label>
+            </div>
+          </fieldset>
+        </div>
+
+        <div class="ob-step hidden" data-ob-step="5">
+          <h3 class="ob-summary-title">Ready to build</h3>
+          <dl class="ob-summary" id="ob-summary"></dl>
+          <div id="ob-loading" class="ob-loading hidden" role="status" aria-live="polite">
+            <span class="ob-spinner" aria-hidden="true"></span>
+            <span>Designing your courses&hellip; this can take up to a minute</span>
+          </div>
+        </div>
+
+        <p id="ob-error" class="ob-error hidden" role="alert"></p>
+
+        <div class="modal-footer">
+          <button id="btn-ob-back" class="btn btn-ghost" type="button">Back</button>
+          <button id="btn-ob-next" class="btn btn-primary" type="button">Next</button>
+          <button id="btn-ob-submit" class="btn btn-primary hidden" type="submit">Build my plan</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: NEW COURSE / GENERATE FROM GOAL -->
+  <div id="modal-create" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-create-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="modal-create-title">Create Learning Plan</h2>
+        <button class="icon-btn modal-close" type="button" data-close="modal-create" aria-label="Close">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-tabs" role="tablist">
+        <button id="create-tab-course" class="tab active" type="button" data-create-mode="course">Single Course</button>
+        <button id="create-tab-goal" class="tab" type="button" data-create-mode="goal">General Goal (Auto-Generate Courses)</button>
+      </div>
+
+      <!-- AI Provider & Model for Plan Generation -->
+      <div class="field-row" style="margin-bottom: 14px;">
+        <div class="field">
+          <label for="create-provider-select" class="label-with-tip">
+            <span>Planning Provider</span>
+            <span class="tip-badge" tabindex="0" data-tip="Builds the course outline. Starts from your Planning model in Settings; change it here for this plan only.">?</span>
+          </label>
+          <select id="create-provider-select">
+            <option value="gemini">Gemini API</option>
+            <option value="claude-cli">Claude (Local CLI)</option>
+            <option value="claude-api">Claude API</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="create-model-select" class="label-with-tip">
+            <span>Planning Model</span>
+            <span class="tip-badge" tabindex="0" data-tip="Fast models (Flash / Sonnet) are great for daily drills; Pro / Opus are best for deep architecture topics.">?</span>
+          </label>
+          <select id="create-model-select"></select>
+        </div>
+      </div>
+
+      <!-- Single Course Form -->
+      <form id="form-new-course" class="modal-form">
+        <div class="field">
+          <label for="nc-topic">Course Topic</label>
+          <input id="nc-topic" type="text" placeholder="e.g. Distributed Consensus (Raft), PostgreSQL Indexing, Go Concurrency" required />
+        </div>
+        <div class="field">
+          <label for="nc-parent">Parent course</label>
+          <select id="nc-parent">
+            <option value="">None (top-level course)</option>
+          </select>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="nc-category" class="label-with-tip">
+              <span>Category</span>
+              <span class="tip-badge" tabindex="0" data-tip="Groups related sub-courses together — e.g. System Design -> Load Balancing, Consistent Hashing, Caching.">?</span>
+            </label>
+            <input id="nc-category" type="text" list="category-suggestions" placeholder="e.g. System Design, Backend, AI" value="System Design" aria-describedby="nc-category-hint" />
+            <span id="nc-category-hint" class="field-hint hidden">Inherited from parent course</span>
+            <datalist id="category-suggestions">
+              <option value="System Design"></option>
+              <option value="Backend Engineering"></option>
+              <option value="Databases"></option>
+              <option value="Algorithms &amp; DS"></option>
+              <option value="AI &amp; ML"></option>
+              <option value="DevOps &amp; Cloud"></option>
+              <option value="Frontend"></option>
+              <option value="Languages"></option>
+            </datalist>
+          </div>
+        </div>
+        <div class="field">
+          <label for="nc-goal" class="label-with-tip">
+            <span>Specific Goal</span>
+            <span class="tip-badge" tabindex="0" data-tip="Shapes every question and example — e.g. interview questions, work debugging, or university exam prep.">?</span>
+          </label>
+          <input id="nc-goal" type="text" placeholder="e.g. System design interview & production debugging" />
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="nc-target" class="label-with-tip">
+              <span>Mastery Goal</span>
+              <span class="tip-badge" tabindex="0" data-tip="How deeply you want to master this topic. Sets the target line on your progress bar (80% = work & interview ready).">?</span>
+            </label>
+            <select id="nc-target">
+              <option value="70">Solid Overview (70%)</option>
+              <option value="80" selected>Independent · Work &amp; Interview (80%)</option>
+              <option value="90">Deep Mastery · Edge Cases (90%)</option>
+              <option value="95">Expert · Can Teach Others (95%)</option>
+            </select>
+            <span class="field-hint" id="nc-target-hint">Level 4: solve real problems without hints.</span>
+          </div>
+          <div class="field">
+            <label for="nc-minutes" class="label-with-tip">
+              <span>Session Length</span>
+              <span class="tip-badge" tabindex="0" data-tip="Default focus timer budget per study session. The tutor paces units to fit your clock.">?</span>
+            </label>
+            <select id="nc-minutes">
+              <option value="15">Quick Sprint (15 min)</option>
+              <option value="25" selected>Pomodoro Focus (25 min)</option>
+              <option value="90">Deep Work Block (90 min)</option>
+            </select>
+            <span class="field-hint">Timer warns you at 5 min remaining.</span>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-ghost" type="button" data-close="modal-create">Cancel</button>
+          <button id="btn-submit-course" class="btn btn-primary" type="submit">Generate &amp; Create Course</button>
+        </div>
+      </form>
+
+      <!-- General Goal Form -->
+      <form id="form-new-goal" class="modal-form hidden">
+        <p class="helper-text">Describe a broad career or study goal. AI will automatically design 3–5 structured courses with modules and starter units, and track your combined progress.</p>
+        <div class="field">
+          <label for="ng-title">General Goal</label>
+          <input id="ng-title" type="text" placeholder="e.g. Become a Senior Distributed Systems Engineer" required />
+        </div>
+        <div class="field">
+          <label for="ng-desc">Context / Focus Areas (optional)</label>
+          <textarea id="ng-desc" rows="3" placeholder="e.g. Preparing for Senior Backend interviews in 3 months, strong in Python, want deeper databases, caching, and system design."></textarea>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="ng-target" class="label-with-tip">
+              <span>Mastery Goal</span>
+              <span class="tip-badge" tabindex="0" data-tip="Applied to all generated courses in this roadmap.">?</span>
+            </label>
+            <select id="ng-target">
+              <option value="70">Solid Overview (70%)</option>
+              <option value="80" selected>Independent · Work &amp; Interview (80%)</option>
+              <option value="90">Deep Mastery (90%)</option>
+              <option value="95">Expert · Teach Others (95%)</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="ng-date">Target Date (optional)</label>
+          <input id="ng-date" type="date" />
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-ghost" type="button" data-close="modal-create">Cancel</button>
+          <button id="btn-submit-goal" class="btn btn-primary" type="submit">Auto-Generate Courses</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: CATEGORIZED SETTINGS -->
+  <div id="modal-settings" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-settings-title">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <h2 id="modal-settings-title">Settings</h2>
+        <button class="icon-btn modal-close" type="button" data-close="modal-settings" aria-label="Close">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Settings Category Tabs -->
+      <div class="settings-cats" role="tablist" aria-label="Settings Categories">
+        <button class="settings-cat-btn active" type="button" role="tab" data-settings-cat="ai" aria-selected="true">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M12 2a4 4 0 0 1 4 4v2a4 4 0 0 1-8 0V6a4 4 0 0 1 4-4z"></path>
+            <path d="M6 10v1a6 6 0 0 0 12 0v-1"></path>
+            <line x1="12" y1="17" x2="12" y2="22"></line>
+          </svg>
+          <span>AI &amp; Models</span>
+        </button>
+        <button class="settings-cat-btn" type="button" role="tab" data-settings-cat="reading" aria-selected="false">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"></path>
+            <circle cx="12" cy="12" r="3"></circle>
+          </svg>
+          <span>Appearance &amp; Reading</span>
+        </button>
+        <button class="settings-cat-btn" type="button" role="tab" data-settings-cat="course" aria-selected="false">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+          </svg>
+          <span>Course</span>
+        </button>
+      </div>
+
+      <!-- Category 1: AI & Models -->
+      <div id="settings-cat-ai" class="settings-pane active">
+        <div id="provider-cards" class="provider-cards"></div>
+        <form id="form-settings" class="modal-form">
+          <section class="settings-group" aria-labelledby="settings-route-title">
+            <div class="settings-group-head">
+              <h3 id="settings-route-title" class="settings-group-title">Models by task</h3>
+              <p class="field-hint">Use a fast model for daily tutoring and a deeper one for planning, or keep one model for everything.</p>
+            </div>
+            <div class="route-table">
+            <div class="route-row">
+              <div class="route-task">
+                <span class="route-name">Default</span>
+                <span class="route-desc">Used for everything else</span>
+              </div>
+              <select id="set-provider" aria-label="Default provider">
+                <option value="gemini">Gemini</option>
+                <option value="claude-cli">Claude CLI</option>
+                <option value="claude-api">Claude API</option>
+              </select>
+              <select id="set-model-select" aria-label="Default model"></select>
+            </div>
+            <div class="route-row">
+              <div class="route-task">
+                <span class="route-name">Learning</span>
+                <span class="route-desc">Tutor chat, questions, grading</span>
+              </div>
+              <select id="set-learn-provider" data-role-provider="learn" aria-label="Learning provider">
+                <option value="">Use default</option>
+                <option value="gemini">Gemini</option>
+                <option value="claude-cli">Claude CLI</option>
+                <option value="claude-api">Claude API</option>
+              </select>
+              <select id="set-learn-model" aria-label="Learning model"></select>
+            </div>
+            <div class="route-row">
+              <div class="route-task">
+                <span class="route-name">Planning</span>
+                <span class="route-desc">Course and goal roadmaps</span>
+              </div>
+              <select id="set-plan-provider" data-role-provider="plan" aria-label="Planning provider">
+                <option value="">Use default</option>
+                <option value="gemini">Gemini</option>
+                <option value="claude-cli">Claude CLI</option>
+                <option value="claude-api">Claude API</option>
+              </select>
+              <select id="set-plan-model" aria-label="Planning model"></select>
+            </div>
+            </div>
+          </section>
+          <section class="settings-group" aria-labelledby="settings-keys-title">
+            <div class="settings-group-head">
+              <h3 id="settings-keys-title" class="settings-group-title">API keys</h3>
+              <p class="field-hint">Saved only on this computer (SQLite). Claude Code (Local CLI) needs no key.</p>
+            </div>
+            <div class="field">
+              <label for="set-gemini-key">Gemini API key</label>
+              <div class="key-row">
+                <input id="set-gemini-key" type="password" placeholder="AIza..." autocomplete="off" aria-describedby="set-gemini-key-hint" />
+                <button id="btn-clear-gemini-key" class="btn btn-ghost btn-sm btn-danger-text hidden" type="button" data-clear-key="gemini">Remove saved key</button>
+              </div>
+              <span id="set-gemini-key-hint" class="field-hint">Leave blank to keep the current key. You can also set GEMINI_API_KEY in .env.</span>
+            </div>
+            <div class="field">
+              <label for="set-anthropic-key">Anthropic API key</label>
+              <div class="key-row">
+                <input id="set-anthropic-key" type="password" placeholder="sk-ant-..." autocomplete="off" aria-describedby="set-anthropic-key-hint" />
+                <button id="btn-clear-anthropic-key" class="btn btn-ghost btn-sm btn-danger-text hidden" type="button" data-clear-key="anthropic">Remove saved key</button>
+              </div>
+              <span id="set-anthropic-key-hint" class="field-hint">Optional. Only needed for the Claude API provider.</span>
+            </div>
+          </section>
+          <div class="modal-footer modal-footer-sticky">
+            <button class="btn btn-ghost" type="button" data-close="modal-settings">Close</button>
+            <button class="btn btn-primary" type="submit">Save AI Settings</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Category 2: Appearance & Reading -->
+      <div id="settings-cat-reading" class="settings-pane">
+        <div class="field" style="margin-bottom: 16px;">
+          <label>Color Theme</label>
+          <div class="theme-switcher" role="group" aria-label="Color Theme">
+            <button class="theme-btn" type="button" data-theme-pick="violet" title="Violet Studio">
+              <span class="theme-swatch" style="background: linear-gradient(135deg, #7C3AED, #FAF5FF);"></span>
+              <span>Violet</span>
+            </button>
+            <button class="theme-btn" type="button" data-theme-pick="midnight" title="Midnight Dark">
+              <span class="theme-swatch" style="background: linear-gradient(135deg, #0B1020, #8B5CF6);"></span>
+              <span>Dark</span>
+            </button>
+            <button class="theme-btn" type="button" data-theme-pick="parchment" title="Warm Parchment">
+              <span class="theme-swatch" style="background: linear-gradient(135deg, #B45309, #FAF6EE);"></span>
+              <span>Paper</span>
+            </button>
+            <button class="theme-btn" type="button" data-theme-pick="forest" title="Forest Focus">
+              <span class="theme-swatch" style="background: linear-gradient(135deg, #059669, #F2FBF7);"></span>
+              <span>Forest</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="setting-toggle-list">
+          <div class="setting-toggle-row">
+            <div>
+              <div class="setting-toggle-title">Bionic Reading</div>
+              <div class="field-hint">Bold word prefixes in tutor explanations for faster scanning and higher focus.</div>
+            </div>
+            <button id="btn-bionic-toggle" class="switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle Bionic Reading">
+              <span class="switch-knob"></span>
+            </button>
+          </div>
+
+          <div class="setting-toggle-row">
+            <div>
+              <div class="setting-toggle-title">Focus Mode</div>
+              <div class="field-hint">Hide sidebars and center the chat for distraction-free deep study (Esc to exit).</div>
+            </div>
+            <button id="btn-focus-switch" class="switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle Focus Mode">
+              <span class="switch-knob"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="modal-footer" style="margin-top: 18px;">
+          <button class="btn btn-primary" type="button" data-close="modal-settings">Done</button>
+        </div>
+      </div>
+
+      <!-- Category 3: Active Course Settings -->
+      <div id="settings-cat-course" class="settings-pane">
+        <div id="settings-course-empty" class="helper-text">
+          Open a course first to configure its tutor tone, mastery goal, or delete the course.
+        </div>
+        <div id="settings-course-controls" class="modal-form hidden">
+          <div class="field">
+            <label for="course-parent-select">Parent course</label>
+            <select id="course-parent-select">
+              <option value="">None (top-level course)</option>
+            </select>
+            <span class="field-hint">Nest this course under another one. Choose None to make it top-level.</span>
+          </div>
+          <div class="field">
+            <label for="course-category-input">Category</label>
+            <input id="course-category-input" type="text" list="category-suggestions" placeholder="e.g. System Design" />
+            <span class="field-hint">Move this course into any category folder (saves automatically on blur/Enter).</span>
+          </div>
+          <div class="field">
+            <label for="course-tone-select">Tutor Tone</label>
+            <select id="course-tone-select">
+              <option value="balanced">Balanced — clear feedback &amp; occasional challenges</option>
+              <option value="strict">Strict — no praise, frequent "are you sure?" probes</option>
+              <option value="gentle">Gentle — encouraging with hints after mistakes</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="course-target-select">Mastery Goal</label>
+            <select id="course-target-select">
+              <option value="70">Solid Overview (70%)</option>
+              <option value="80">Independent · Work &amp; Interview (80%)</option>
+              <option value="90">Deep Mastery · Edge Cases (90%)</option>
+              <option value="95">Expert · Can Teach Others (95%)</option>
+            </select>
+          </div>
+
+          <div class="danger-zone">
+            <div>
+              <div class="setting-toggle-title" style="color: var(--color-destructive);">Delete Course</div>
+              <div class="field-hint">Permanently remove this course and its progress from SQLite.</div>
+            </div>
+            <button id="btn-delete-course" class="btn btn-danger btn-sm" type="button">Delete</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

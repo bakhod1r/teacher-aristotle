@@ -1,0 +1,80 @@
+# Teacher Aristotle — Mastery Learning Studio Features
+
+A native **Rust + SQLite** personal learning studio built around the **Teacher Aristotle** divide-and-conquer mastery pedagogy, designed with **UI/UX Pro Max**.
+
+---
+
+## Implemented Features
+
+### 1. Native Rust Backend & Single-Binary Architecture (`webapp-rs/`)
+- **Runtime:** Pure Rust (`axum` + `tokio` + `rusqlite` bundled SQLite + `reqwest` with `rustls`).
+- **Embedded Frontend:** HTML, CSS, and JS assets are compiled directly into the release binary (`include_str!`), so `teacher-aristotle-web` runs as a standalone binary from anywhere.
+- **SQLite Persistence (`~/.teacher-aristotle/aristotle.db`):**
+  - Stores courses, goals, modules, units, mastery scores, caps, spaced-review dates, open/closed gaps, vocabulary terms, chat history, daily habits, habit logs, Pomodoro sessions, and provider settings.
+  - Automatically imports legacy `~/.teacher-aristotle/*.json` courses on first launch.
+
+### 2. Multi-Course Learning & Progress Dashboard
+- **Parallel Learning:** Track and switch between multiple active courses simultaneously.
+- **KPI Command Strip:**
+  - Overall Mastery `%` with animated SVG progress ring
+  - Active Courses count & how many reached their target
+  - Spaced Reviews Due Today count
+  - Open Knowledge Gaps count
+- **Course Progress Cards:** Visual progress bar with target marker, mastery level (`Level 0–5`), per-module mini bars, due review & gap badges, and one-click continuation.
+- **Learning Plan Creation:**
+  - **Single Course:** Create a course with AI-generated modules & starter units, preset Mastery Goal choices (`70%`, `80%`, `90%`, `95%`), preset Session Length (`15–90 min`), and inline `?` tooltips + helper hints.
+  - **General Goal → Auto-Generate Courses:** Describe a broad goal (e.g., *"Become a Senior Backend Engineer"*) and AI automatically generates 3–5 structured courses linked to that goal.
+
+### 3. Multi-Provider AI Tutor Chat & Live Model Selection
+- **Supported Providers:**
+  - **Gemini API:** Model list is fetched live from Google when a key is set. Auto-reads `GEMINI_API_KEY` / `GOOGLE_API_KEY` from environment, `.env`, `~/.teacher-aristotle/.env`, or Settings (`gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-2.0-flash`).
+  - **Claude (Local CLI):** Connects directly to local `claude` CLI using existing authentication (`sonnet`, `opus`, `haiku`).
+  - **Claude API:** Optional `ANTHROPIC_API_KEY` support (`claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5`).
+- **Live Switching:** Switch AI Provider & Model directly in the Course Studio header, in the Create Learning Plan modal, or in Settings.
+- **Per-Task Model Routing:** In Settings → AI, pick a provider and model per task: Learning (tutor chat), Planning (course/goal generation), and Default (everything else). "Use default" inherits the Default choice.
+- **Automatic Mastery Sync:** Tutor replies follow the Teacher Aristotle structure (`## Answer`, `## Concept`, `## Question`) and automatically sync scores, caps (`59 / 79 / 94 / 100`), spaced review ladder (`1, 3, 7, 14, 30 days`), gaps (closed after 2 consecutive correct answers), and new terms into SQLite.
+- **Quick Tutor Chips:** One-click prompts (`Continue Unit`, `Quiz Me`, `Explain Simpler`, `Teach-back`, `Summary`).
+
+### 4. Course Study Studio & Inspector Panel
+- **Interactive Skill Map:** Click any unit to focus, view `held:` mastery limits and `due` dates, or split untested modules into units.
+- **Gaps & Session Timer:** View open/closed gaps (`0/2`, `1/2`) alongside a session countdown timer.
+- **Vocabulary / Terms Bank:** View and add plain-language definitions for key terms.
+- **Quick Score Controls:** Manual scoring buttons (`+10 Check`, `+10 Apply`, `+20 Fast`, `+10 Review`, `+10 Teach-back`, `+5 Hint`, `-10 Wrong`, `-5 Tell`) enforcing all scoring rules.
+- **Draggable Min/Max Resizer:** Drag the vertical divider between Chat and the Inspector panel (`260px`–`620px`), or click the pill handle / double-click to minimize/maximize the side panel (persisted in `localStorage`).
+
+### 5. Productivity & Consistency Tools
+- **Pomodoro Focus Timer:** `15m` Quick Sprint, `25m` Pomodoro, and `90m` Deep Work presets with circular SVG countdown ring, Start/Pause/Reset, manual `+1 Log`, and automatic SQLite logging of daily focus sessions.
+- **Daily Habit Tracker:** Starter study habits + add/delete custom habits, one-click daily check-in with `checkPop` animation, live streak counter (`Xd`), and 7-day completion dot strip saved in SQLite.
+
+### 6. UI/UX Pro Max Polish, Themes & Reading Modes
+- **Design System:** Persisted in [MASTER.md](design-system/teacher-aristotle/MASTER.md) and [tokens.css](design-system/teacher-aristotle/tokens.css) (`Space Grotesk`, `DM Sans`, `JetBrains Mono`, crisp SVG icons, accessible contrast, visible focus rings).
+- **Minimal Sticky Header & Smooth Animated Sidebar:**
+  - Clean glassmorphic sticky header with animated 3-bar sidebar toggle, context breadcrumb, `+ New`, and `Settings (⚙️)`.
+  - Smooth slide-open/close sidebar (`280ms cubic-bezier`) with active left accent bars and live inline progress bars for every course.
+- **4 Curated Themes (in Settings):** `Violet` (Light), `Dark` (Midnight), `Paper` (Warm Parchment), and `Forest` (Emerald Focus).
+- **Bionic Reading Mode:** Bold-prefixes words in tutor explanations for faster scanning across English, Uzbek, and Russian (preserves `code` and `<pre>` blocks untouched).
+- **Focus Mode:** Distraction-free centered reading layout hiding sidebars and inspector (`Esc` to exit).
+- **GPU-Composited Animations:** Staggered card entrances, smooth modal/toast pop-ins, tactile button press feedback, live AI status pulse, and full `prefers-reduced-motion` support.
+
+---
+
+### 7. Course Hierarchy, Adaptive Setup, Export & Activity
+- **Hierarchical Courses:** Any course can hold sub-courses to any depth. Sidebar shows a collapsible tree with a `+` on each row; dashboard cards list their sub-courses; the studio has a breadcrumb and a Sub-courses block. A parent's percentage is the average of everything inside it; empty "folder" courses do not drag down overall stats. Move a course from Settings → Course → Parent course. Deleting a parent keeps its sub-courses.
+- **AI Adaptive Setup:** Four short questions (goal, level, daily time, teaching style) generate a parent course with sub-courses, a target mastery, study habits, a Pomodoro preset, and a theme.
+- **Automatic Language:** No language picker. The tutor replies in the language the student writes in; course and module titles follow the language of the topic or goal text.
+- **Anki Export:** Terms tab → `Export to Anki (CSV)` downloads terms and open gaps as `Front,Back,Tags`.
+- **Study Activity Heatmap:** One-year GitHub-style calendar on the dashboard combining Pomodoros, habit check-ins, and scored answers, with current streak.
+- **Local-Only Guard:** The API rejects cross-site requests and foreign `Host` headers. With `--host 0.0.0.0` it also accepts private LAN addresses.
+
+---
+
+## Running & Testing (Rust)
+
+```bash
+cd webapp-rs
+cargo test
+cargo build --release
+./target/release/teacher-aristotle-web --host 127.0.0.1 --port 3847
+```
+
+Open **http://127.0.0.1:3847** in your browser.

@@ -1,0 +1,2187 @@
+use chrono::{Duration, Local, NaiveDate};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub const LADDER: [i64; 5] = [1, 3, 7, 14, 30];
+
+pub fn default_home() -> PathBuf {
+    if let Ok(d) = std::env::var("TEACHER_ARISTOTLE_DIR")
+        && !d.trim().is_empty() {
+            return PathBuf::from(d);
+        }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".teacher-aristotle")
+}
+
+pub fn default_db_path() -> PathBuf {
+    if let Ok(p) = std::env::var("TEACHER_ARISTOTLE_DB")
+        && !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    default_home().join("aristotle.db")
+}
+
+pub fn today_date() -> NaiveDate {
+    if let Ok(forced) = std::env::var("TEACHER_ARISTOTLE_TODAY")
+        && let Ok(d) = NaiveDate::parse_from_str(forced.trim(), "%Y-%m-%d") {
+            return d;
+        }
+    Local::now().date_naive()
+}
+
+pub fn today_iso() -> String {
+    today_date().format("%Y-%m-%d").to_string()
+}
+
+pub fn now_iso() -> String {
+    Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
+pub fn half_up(x: f64) -> i64 {
+    (x + 0.5).floor() as i64
+}
+
+pub fn slugify(text: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in text.trim().chars() {
+        if ch.is_alphanumeric() {
+            out.extend(ch.to_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "course".to_string()
+    } else {
+        trimmed
+    }
+}
+
+pub fn level_label(score: Option<f64>) -> (i64, &'static str) {
+    let Some(raw) = score else {
+        return (0, "Not tested");
+    };
+    let s = half_up(raw);
+    if s < 20 {
+        (0, "Unaware")
+    } else if s < 40 {
+        (1, "Heard of it")
+    } else if s < 60 {
+        (2, "Can follow along")
+    } else if s < 80 {
+        (3, "Can do with help")
+    } else if s < 95 {
+        (4, "Independent")
+    } else {
+        (5, "Can teach it")
+    }
+}
+
+fn held_label(cap: i64) -> Option<&'static str> {
+    match cap {
+        59 => Some("held: apply"),
+        79 => Some("held: review"),
+        94 => Some("held: edge + teach-back"),
+        _ => None,
+    }
+}
+
+fn unit_cap(apply_ok: bool, offfocus_ok: bool, edge_ok: bool, teach_ok: bool, open_gaps: i64) -> i64 {
+    if !apply_ok {
+        59
+    } else if open_gaps > 0 || !offfocus_ok {
+        79
+    } else if !(edge_ok && teach_ok) {
+        94
+    } else {
+        100
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModuleSeed {
+    pub name: String,
+    pub diag: Option<i64>,
+    #[serde(default)]
+    pub units: Vec<UnitSeed>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnitSeed {
+    pub name: String,
+    pub score: Option<i64>,
+}
+
+struct TreeNode {
+    slug: String,
+    topic: String,
+    target: i64,
+    parent_id: Option<i64>,
+    overall: i64,
+    has_modules: bool,
+}
+
+/// Snapshot of the course hierarchy, built in two queries for all courses.
+struct CourseTree {
+    nodes: HashMap<i64, TreeNode>,
+    children: HashMap<i64, Vec<i64>>,
+}
+
+const MAX_TREE_DEPTH: usize = 32;
+
+impl CourseTree {
+    fn load(conn: &Connection) -> Self {
+        // Per-module score: mean of unit scores, else diagnostic score, else 0.
+        let mut mod_scores: HashMap<i64, Vec<f64>> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT m.course_id, (SELECT AVG(u.score) FROM units u WHERE u.module_id = m.id), m.diag_score FROM modules m",
+        ) && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<i64>>(2)?))
+        }) {
+            for (cid, avg, diag) in rows.flatten() {
+                mod_scores
+                    .entry(cid)
+                    .or_default()
+                    .push(avg.or(diag.map(|d| d as f64)).unwrap_or(0.0));
+            }
+        }
+        let mut nodes = HashMap::new();
+        let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT id, slug, topic, parent_id, target FROM courses ORDER BY id ASC")
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<i64>>(4)?.unwrap_or(80),
+                ))
+            })
+        {
+            for (id, slug, topic, parent_id, target) in rows.flatten() {
+                let scores = mod_scores.remove(&id).unwrap_or_default();
+                let overall = if scores.is_empty() {
+                    0
+                } else {
+                    half_up(scores.iter().sum::<f64>() / scores.len() as f64)
+                };
+                if let Some(p) = parent_id {
+                    children.entry(p).or_default().push(id);
+                }
+                nodes.insert(id, TreeNode { slug, topic, target, parent_id, overall, has_modules: !scores.is_empty() });
+            }
+        }
+        Self { nodes, children }
+    }
+
+    /// Ancestor ids, nearest parent first. Cycle-safe and capped.
+    fn ancestors(&self, id: i64) -> Vec<i64> {
+        let mut out = Vec::new();
+        let mut cur = self.nodes.get(&id).and_then(|n| n.parent_id);
+        while let Some(p) = cur {
+            if out.len() >= MAX_TREE_DEPTH || p == id || out.contains(&p) {
+                break;
+            }
+            out.push(p);
+            cur = self.nodes.get(&p).and_then(|n| n.parent_id);
+        }
+        out
+    }
+
+    fn rollup(&self, id: i64) -> i64 {
+        let mut seen = vec![id];
+        let mut stack = vec![id];
+        let mut sum = 0i64;
+        let mut n = 0i64;
+        while let Some(cur) = stack.pop() {
+            if let Some(node) = self.nodes.get(&cur)
+                && node.has_modules
+            {
+                sum += node.overall;
+                n += 1;
+            }
+            for &c in self.children.get(&cur).map(Vec::as_slice).unwrap_or(&[]) {
+                if !seen.contains(&c) {
+                    seen.push(c);
+                    stack.push(c);
+                }
+            }
+        }
+        if n == 0 { 0 } else { half_up(sum as f64 / n as f64) }
+    }
+
+    fn child_count(&self, id: i64) -> usize {
+        self.children.get(&id).map_or(0, Vec::len)
+    }
+
+    fn fields(&self, id: i64) -> Vec<(String, Value)> {
+        let Some(node) = self.nodes.get(&id) else { return vec![] };
+        let mut chain = self.ancestors(id);
+        chain.reverse();
+        let path: Vec<Value> = chain
+            .iter()
+            .filter_map(|a| self.nodes.get(a))
+            .map(|n| json!({ "slug": n.slug, "topic": n.topic }))
+            .collect();
+        let kids: Vec<Value> = self
+            .children
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|c| self.nodes.get(c).map(|n| (*c, n)))
+            .map(|(c, n)| {
+                json!({
+                    "slug": n.slug,
+                    "topic": n.topic,
+                    "overall": n.overall,
+                    "rollup": self.rollup(c),
+                    "target": n.target,
+                    "child_count": self.child_count(c),
+                })
+            })
+            .collect();
+        let parent_slug = node.parent_id.and_then(|p| self.nodes.get(&p)).map(|p| p.slug.clone());
+        vec![
+            ("parent_slug".into(), json!(parent_slug)),
+            ("depth".into(), json!(path.len())),
+            ("path".into(), json!(path)),
+            ("child_count".into(), json!(kids.len())),
+            ("children".into(), json!(kids)),
+            ("rollup".into(), json!(self.rollup(id))),
+            ("is_container".into(), json!(!node.has_modules && !kids.is_empty())),
+        ]
+    }
+}
+
+pub struct AristotleDB {
+    pub db_path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl AristotleDB {
+    pub fn open(db_path: Option<PathBuf>) -> Result<Self, String> {
+        let path = db_path.unwrap_or_else(default_db_path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Failed creating DB dir: {e}"))?;
+        }
+        let conn = Connection::open(&path).map_err(|e| format!("Failed opening SQLite: {e}"))?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")
+            .map_err(|e| format!("PRAGMA failed: {e}"))?;
+
+        let db = Self {
+            db_path: path,
+            conn: Mutex::new(conn),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS goals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                target_date TEXT DEFAULT '',
+                status TEXT DEFAULT 'active',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS courses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT UNIQUE NOT NULL,
+                topic TEXT NOT NULL,
+                category TEXT DEFAULT 'General',
+                language TEXT DEFAULT 'English',
+                goal TEXT DEFAULT '',
+                goal_id INTEGER REFERENCES goals(id) ON DELETE SET NULL,
+                parent_id INTEGER REFERENCES courses(id) ON DELETE SET NULL,
+                target INTEGER DEFAULT 80,
+                tone TEXT DEFAULT 'balanced',
+                minutes INTEGER DEFAULT 45,
+                focus_unit TEXT DEFAULT NULL,
+                status TEXT DEFAULT 'active',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS modules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+                no INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                diag_score INTEGER DEFAULT NULL,
+                UNIQUE(course_id, no)
+            );
+
+            CREATE TABLE IF NOT EXISTS units (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+                module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
+                unit_code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                score INTEGER DEFAULT 10,
+                interval_days INTEGER DEFAULT NULL,
+                due_date TEXT DEFAULT NULL,
+                wrong_count INTEGER DEFAULT 0,
+                apply_ok INTEGER DEFAULT 0,
+                offfocus_ok INTEGER DEFAULT 0,
+                edge_ok INTEGER DEFAULT 0,
+                teach_ok INTEGER DEFAULT 0,
+                UNIQUE(course_id, unit_code)
+            );
+
+            CREATE TABLE IF NOT EXISTS gaps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+                unit_code TEXT NOT NULL,
+                text TEXT NOT NULL,
+                opened_at TEXT NOT NULL,
+                hits INTEGER DEFAULT 0,
+                status TEXT DEFAULT 'open',
+                closed_at TEXT DEFAULT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS terms (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+                term TEXT NOT NULL,
+                meaning TEXT NOT NULL,
+                UNIQUE(course_id, term)
+            );
+
+            CREATE TABLE IF NOT EXISTS evidence (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+                entry TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                provider TEXT DEFAULT '',
+                model TEXT DEFAULT '',
+                meta_json TEXT DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS habits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                color TEXT DEFAULT '#7C3AED',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS habit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                habit_id INTEGER NOT NULL REFERENCES habits(id) ON DELETE CASCADE,
+                log_date TEXT NOT NULL,
+                UNIQUE(habit_id, log_date)
+            );
+
+            CREATE TABLE IF NOT EXISTS pomodoro_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_slug TEXT DEFAULT '',
+                mode TEXT DEFAULT 'focus',
+                duration_minutes INTEGER DEFAULT 25,
+                completed_at TEXT NOT NULL
+            );
+            "#,
+        )
+        .map_err(|e| format!("Schema init error: {e}"))?;
+
+        // Migrate databases created before course hierarchy existed.
+        let has_parent = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(courses)")
+                .map_err(|e| format!("Schema init error: {e}"))?;
+            let names: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| format!("Schema init error: {e}"))?
+                .flatten()
+                .collect();
+            names.iter().any(|n| n == "parent_id")
+        };
+        if !has_parent {
+            conn.execute(
+                "ALTER TABLE courses ADD COLUMN parent_id INTEGER REFERENCES courses(id) ON DELETE SET NULL",
+                [],
+            )
+            .map_err(|e| format!("Schema migration error: {e}"))?;
+        }
+
+        let hcount: i64 = conn
+            .query_row("SELECT COUNT(*) FROM habits", [], |r| r.get(0))
+            .unwrap_or(0);
+        if hcount == 0 {
+            let ts = now_iso();
+            for (title, color) in [
+                ("25m Deep Study Session", "#7C3AED"),
+                ("Clear Due Spaced Reviews", "#0891B2"),
+                ("Explain 1 Concept in Own Words", "#059669"),
+            ] {
+                let _ = conn.execute(
+                    "INSERT INTO habits(title, color, created_at) VALUES (?1, ?2, ?3)",
+                    params![title, color, ts],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // ---------- Settings ----------
+
+    pub fn get_setting(&self, key: &str, default: &str) -> String {
+        let Ok(conn) = self.conn.lock() else {
+            return default.to_string();
+        };
+        conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| default.to_string())
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ---------- Import Legacy JSON ----------
+
+    pub fn import_legacy_json_dir(&self, dir: Option<&Path>) -> Vec<String> {
+        let src_dir = dir.map(PathBuf::from).unwrap_or_else(default_home);
+        let Ok(entries) = fs::read_dir(&src_dir) else {
+            return vec![];
+        };
+        let mut imported = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            if path.file_name().and_then(|s| s.to_str()) == Some("profile.json") {
+                continue;
+            }
+            let Some(slug) = path.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
+                continue;
+            };
+            let marker = format!("imported:{slug}");
+            if !self.get_setting(&marker, "").is_empty() {
+                continue;
+            }
+            if self.course_exists(&slug) {
+                let _ = self.set_setting(&marker, "1");
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&path) else { continue };
+            let Ok(data) = serde_json::from_str::<Value>(&raw) else { continue };
+            if data.get("topic").is_none() || data.get("modules").is_none() {
+                continue;
+            }
+            if self.import_course_value(&slug, &data).is_ok() {
+                let _ = self.set_setting(&marker, "1");
+                imported.push(slug);
+            }
+        }
+        imported
+    }
+
+    fn course_exists(&self, slug: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.query_row("SELECT 1 FROM courses WHERE slug = ?1", params![slug], |r| r.get::<_, i64>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    fn import_course_value(&self, slug: &str, data: &Value) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let updated = data
+            .get("updated")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(today_iso);
+        conn.execute(
+            r#"INSERT INTO courses(slug, topic, category, language, goal, target, tone, minutes, focus_unit, status, created_at, updated_at)
+               VALUES (?1, ?2, 'Imported', ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?9)"#,
+            params![
+                slug,
+                data.get("topic").and_then(|v| v.as_str()).unwrap_or(slug),
+                data.get("language").and_then(|v| v.as_str()).unwrap_or("English"),
+                data.get("goal").and_then(|v| v.as_str()).unwrap_or(""),
+                data.get("target").and_then(|v| v.as_i64()).unwrap_or(80),
+                data.get("tone").and_then(|v| v.as_str()).unwrap_or("balanced"),
+                data.get("minutes").and_then(|v| v.as_i64()).unwrap_or(45),
+                data.get("focus").and_then(|v| v.as_str()),
+                updated,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let cid = conn.last_insert_rowid();
+
+        if let Some(mods) = data.get("modules").and_then(|v| v.as_array()) {
+            for m in mods {
+                let no = m.get("no").and_then(|v| v.as_i64()).unwrap_or(1);
+                let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("Module");
+                let diag = m.get("diag").and_then(|v| v.as_i64());
+                conn.execute(
+                    "INSERT INTO modules(course_id, no, name, diag_score) VALUES (?1, ?2, ?3, ?4)",
+                    params![cid, no, name, diag],
+                )
+                .map_err(|e| e.to_string())?;
+                let mid = conn.last_insert_rowid();
+                if let Some(units) = m.get("units").and_then(|v| v.as_array()) {
+                    for u in units {
+                        conn.execute(
+                            r#"INSERT INTO units(course_id, module_id, unit_code, name, score, interval_days, due_date,
+                                                 wrong_count, apply_ok, offfocus_ok, edge_ok, teach_ok)
+                               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"#,
+                            params![
+                                cid,
+                                mid,
+                                u.get("id").and_then(|v| v.as_str()).unwrap_or("1.1"),
+                                u.get("name").and_then(|v| v.as_str()).unwrap_or("Unit"),
+                                u.get("score").and_then(|v| v.as_i64()).unwrap_or(10),
+                                u.get("interval").and_then(|v| v.as_i64()),
+                                u.get("due").and_then(|v| v.as_str()),
+                                u.get("wrong").and_then(|v| v.as_i64()).unwrap_or(0),
+                                if u.get("apply_ok").and_then(|v| v.as_bool()).unwrap_or(false) { 1 } else { 0 },
+                                if u.get("offfocus_ok").and_then(|v| v.as_bool()).unwrap_or(false) { 1 } else { 0 },
+                                if u.get("edge_ok").and_then(|v| v.as_bool()).unwrap_or(false) { 1 } else { 0 },
+                                if u.get("teach_ok").and_then(|v| v.as_bool()).unwrap_or(false) { 1 } else { 0 },
+                            ],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+        if let Some(gaps) = data.get("gaps").and_then(|v| v.as_array()) {
+            for g in gaps {
+                let _ = conn.execute(
+                    "INSERT INTO gaps(course_id, unit_code, text, opened_at, hits, status, closed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        cid,
+                        g.get("unit").and_then(|v| v.as_str()).unwrap_or("1.1"),
+                        g.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                        g.get("opened").and_then(|v| v.as_str()).unwrap_or(&updated),
+                        g.get("hits").and_then(|v| v.as_i64()).unwrap_or(0),
+                        g.get("status").and_then(|v| v.as_str()).unwrap_or("open"),
+                        g.get("closed").and_then(|v| v.as_str()),
+                    ],
+                );
+            }
+        }
+        if let Some(terms) = data.get("terms").and_then(|v| v.as_array()) {
+            for t in terms {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO terms(course_id, term, meaning) VALUES (?1, ?2, ?3)",
+                    params![
+                        cid,
+                        t.get("term").and_then(|v| v.as_str()).unwrap_or(""),
+                        t.get("meaning").and_then(|v| v.as_str()).unwrap_or(""),
+                    ],
+                );
+            }
+        }
+        if let Some(evs) = data.get("evidence").and_then(|v| v.as_array()) {
+            for ev in evs {
+                if let Some(s) = ev.as_str() {
+                    let _ = conn.execute(
+                        "INSERT INTO evidence(course_id, entry, created_at) VALUES (?1, ?2, ?3)",
+                        params![cid, s, updated],
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---------- Goals & Courses ----------
+
+    pub fn create_goal(&self, title: &str, description: &str, target_date: &str) -> Result<Value, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let ts = now_iso();
+        conn.execute(
+            "INSERT INTO goals(title, description, target_date, status, created_at) VALUES (?1, ?2, ?3, 'active', ?4)",
+            params![title.trim(), description.trim(), target_date.trim(), ts],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = conn.last_insert_rowid();
+        Ok(json!({
+            "id": id,
+            "title": title.trim(),
+            "description": description.trim(),
+            "target_date": target_date.trim(),
+            "status": "active",
+            "created_at": ts,
+        }))
+    }
+
+    pub fn list_goals(&self, courses: &[Value]) -> Vec<Value> {
+        let Ok(conn) = self.conn.lock() else { return vec![] };
+        let mut stmt = match conn.prepare("SELECT id, title, description, target_date, status, created_at FROM goals ORDER BY id DESC") {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "description": r.get::<_, String>(2)?,
+                    "target_date": r.get::<_, String>(3)?,
+                    "status": r.get::<_, String>(4)?,
+                    "created_at": r.get::<_, String>(5)?,
+                }))
+            })
+            .ok();
+
+        let mut out = Vec::new();
+        if let Some(iter) = rows {
+            for mut g in iter.flatten() {
+                let gid = g["id"].as_i64().unwrap_or(-1);
+                let linked: Vec<&Value> = courses
+                    .iter()
+                    .filter(|c| c.get("goal_id").and_then(|v| v.as_i64()) == Some(gid))
+                    .filter(|c| !c["is_container"].as_bool().unwrap_or(false))
+                    .collect();
+                let count = linked.len();
+                let prog = if count > 0 {
+                    let sum: f64 = linked.iter().map(|c| c["overall"].as_f64().unwrap_or(0.0)).sum();
+                    half_up(sum / count as f64)
+                } else {
+                    0
+                };
+                if let Some(obj) = g.as_object_mut() {
+                    obj.insert("course_count".into(), json!(count));
+                    obj.insert("progress".into(), json!(prog));
+                }
+                out.push(g);
+            }
+        }
+        out
+    }
+
+    fn unique_slug_locked(conn: &Connection, base: &str) -> String {
+        let clean = slugify(base);
+        let mut candidate = clean.clone();
+        let mut idx = 2;
+        while conn
+            .query_row("SELECT 1 FROM courses WHERE slug = ?1", params![candidate], |r| r.get::<_, i64>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            candidate = format!("{clean}-{idx}");
+            idx += 1;
+        }
+        candidate
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_course(
+        &self,
+        topic: &str,
+        language: &str,
+        goal: &str,
+        category: &str,
+        target: i64,
+        tone: &str,
+        minutes: i64,
+        goal_id: Option<i64>,
+        modules: &[ModuleSeed],
+    ) -> Result<Value, String> {
+        self.create_course_in(topic, language, goal, category, target, tone, minutes, goal_id, None, modules)
+    }
+
+    /// Looks up `(id, category)` of a course by slug.
+    pub fn course_id_category(&self, slug: &str) -> Option<(i64, String)> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row("SELECT id, category FROM courses WHERE slug = ?1", params![slug], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .optional()
+        .ok()?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_course_in(
+        &self,
+        topic: &str,
+        language: &str,
+        goal: &str,
+        category: &str,
+        target: i64,
+        tone: &str,
+        minutes: i64,
+        goal_id: Option<i64>,
+        parent_id: Option<i64>,
+        modules: &[ModuleSeed],
+    ) -> Result<Value, String> {
+        let slug = {
+            let guard = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
+            let conn: &Connection = &tx;
+            let final_slug = Self::unique_slug_locked(conn, topic);
+            let ts = now_iso();
+            conn.execute(
+                r#"INSERT INTO courses(slug, topic, category, language, goal, goal_id, parent_id, target, tone, minutes, focus_unit, status, created_at, updated_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?11, ?7, ?8, ?9, NULL, 'active', ?10, ?10)"#,
+                params![
+                    final_slug,
+                    topic.trim(),
+                    if category.trim().is_empty() { "General" } else { category.trim() },
+                    if language.trim().is_empty() { "English" } else { language.trim() },
+                    goal.trim(),
+                    goal_id,
+                    target.clamp(50, 100),
+                    tone,
+                    minutes.clamp(5, 240),
+                    ts,
+                    parent_id,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            let cid = conn.last_insert_rowid();
+            let mut first_unit: Option<String> = None;
+
+            for (idx, m) in modules.iter().enumerate() {
+                let no = (idx + 1) as i64;
+                conn.execute(
+                    "INSERT INTO modules(course_id, no, name, diag_score) VALUES (?1, ?2, ?3, ?4)",
+                    params![cid, no, m.name.trim(), m.diag],
+                )
+                .map_err(|e| e.to_string())?;
+                let mid = conn.last_insert_rowid();
+                for (uidx, u) in m.units.iter().enumerate() {
+                    let ucode = format!("{no}.{}", uidx + 1);
+                    if first_unit.is_none() {
+                        first_unit = Some(ucode.clone());
+                    }
+                    let sc = u.score.or(m.diag).unwrap_or(10);
+                    conn.execute(
+                        "INSERT INTO units(course_id, module_id, unit_code, name, score) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![cid, mid, ucode, u.name.trim(), sc],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            if let Some(ref fu) = first_unit {
+                let _ = conn.execute("UPDATE courses SET focus_unit = ?1 WHERE id = ?2", params![fu, cid]);
+            }
+            let _ = conn.execute(
+                "INSERT INTO evidence(course_id, entry, created_at) VALUES (?1, ?2, ?3)",
+                params![cid, format!("{} course created", today_iso()), ts],
+            );
+            tx.commit().map_err(|e| e.to_string())?;
+            final_slug
+        };
+        self.get_course_detail(&slug)
+            .ok_or_else(|| "Failed to load created course".to_string())
+    }
+
+    pub fn delete_course(&self, slug: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let n = conn
+            .execute("DELETE FROM courses WHERE slug = ?1", params![slug])
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn get_course_detail(&self, slug: &str) -> Option<Value> {
+        self.course_detail_inner(slug, true)
+    }
+
+    fn course_detail_inner(&self, slug: &str, with_messages: bool) -> Option<Value> {
+        self.course_detail_with_tree(slug, with_messages, None)
+    }
+
+    fn course_detail_with_tree(&self, slug: &str, with_messages: bool, tree: Option<&CourseTree>) -> Option<Value> {
+        let conn = self.conn.lock().ok()?;
+        let t_iso = today_iso();
+
+        let (cid, mut course_map) = conn
+            .query_row(
+                r#"SELECT id, slug, topic, category, language, goal, goal_id, target, tone, minutes, focus_unit, status, created_at, updated_at, parent_id
+                   FROM courses WHERE slug = ?1"#,
+                params![slug],
+                |r| {
+                    let id: i64 = r.get(0)?;
+                    let obj = json!({
+                        "id": id,
+                        "slug": r.get::<_, String>(1)?,
+                        "topic": r.get::<_, String>(2)?,
+                        "category": r.get::<_, String>(3)?,
+                        "language": r.get::<_, String>(4)?,
+                        "goal": r.get::<_, String>(5)?,
+                        "goal_id": r.get::<_, Option<i64>>(6)?,
+                        "target": r.get::<_, i64>(7)?,
+                        "tone": r.get::<_, String>(8)?,
+                        "minutes": r.get::<_, i64>(9)?,
+                        "focus_unit": r.get::<_, Option<String>>(10)?,
+                        "status": r.get::<_, String>(11)?,
+                        "created_at": r.get::<_, String>(12)?,
+                        "updated_at": r.get::<_, String>(13)?,
+                        "parent_id": r.get::<_, Option<i64>>(14)?,
+                    });
+                    Ok((id, obj))
+                },
+            )
+            .optional()
+            .ok()??;
+
+        let target = course_map["target"].as_i64().unwrap_or(80);
+
+        // Gaps
+        let mut gaps = Vec::new();
+        let mut open_gaps_by_unit: HashMap<String, i64> = HashMap::new();
+        let mut open_gap_count = 0i64;
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, unit_code, text, opened_at, hits, status, closed_at FROM gaps WHERE course_id = ?1 ORDER BY id DESC",
+        )
+            && let Ok(rows) = stmt.query_map(params![cid], |r| {
+                let ucode: String = r.get(1)?;
+                let status: String = r.get(5)?;
+                Ok((
+                    ucode.clone(),
+                    status.clone(),
+                    json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "unit_code": ucode,
+                        "text": r.get::<_, String>(2)?,
+                        "opened_at": r.get::<_, String>(3)?,
+                        "hits": r.get::<_, i64>(4)?,
+                        "status": status,
+                        "closed_at": r.get::<_, Option<String>>(6)?,
+                    }),
+                ))
+            }) {
+                for (ucode, status, g) in rows.flatten() {
+                    if status == "open" {
+                        *open_gaps_by_unit.entry(ucode).or_insert(0) += 1;
+                        open_gap_count += 1;
+                    }
+                    gaps.push(g);
+                }
+            }
+
+        // Units
+        let mut units_by_mod: HashMap<i64, Vec<Value>> = HashMap::new();
+        let mut due_units = Vec::new();
+        let mut total_units = 0i64;
+        let mut mastered_units = 0i64;
+        if let Ok(mut stmt) = conn.prepare(
+            r#"SELECT id, module_id, unit_code, name, score, interval_days, due_date, wrong_count, apply_ok, offfocus_ok, edge_ok, teach_ok
+               FROM units WHERE course_id = ?1 ORDER BY id ASC"#,
+        )
+            && let Ok(rows) = stmt.query_map(params![cid], |r| {
+                let mid: i64 = r.get(1)?;
+                let ucode: String = r.get(2)?;
+                let score: i64 = r.get(4)?;
+                let due: Option<String> = r.get(6)?;
+                let apply_ok = r.get::<_, i64>(8)? != 0;
+                let offfocus_ok = r.get::<_, i64>(9)? != 0;
+                let edge_ok = r.get::<_, i64>(10)? != 0;
+                let teach_ok = r.get::<_, i64>(11)? != 0;
+                let og = *open_gaps_by_unit.get(&ucode).unwrap_or(&0);
+                let lim = unit_cap(apply_ok, offfocus_ok, edge_ok, teach_ok, og);
+                let held = if score >= lim && lim < 100 { held_label(lim) } else { None };
+                let is_due = due.as_deref().map(|d| d <= t_iso.as_str()).unwrap_or(false);
+                let (lvl, lbl) = level_label(Some(score as f64));
+                Ok((
+                    mid,
+                    is_due,
+                    score,
+                    json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "module_id": mid,
+                        "unit_code": ucode,
+                        "name": r.get::<_, String>(3)?,
+                        "score": score,
+                        "interval_days": r.get::<_, Option<i64>>(5)?,
+                        "due_date": due,
+                        "wrong_count": r.get::<_, i64>(7)?,
+                        "apply_ok": apply_ok,
+                        "offfocus_ok": offfocus_ok,
+                        "edge_ok": edge_ok,
+                        "teach_ok": teach_ok,
+                        "open_gaps": og,
+                        "cap": lim,
+                        "held": held,
+                        "is_due": is_due,
+                        "level": lvl,
+                        "level_label": lbl,
+                    }),
+                ))
+            }) {
+                for (mid, is_due, sc, u) in rows.flatten() {
+                    total_units += 1;
+                    if sc >= target {
+                        mastered_units += 1;
+                    }
+                    if is_due {
+                        due_units.push(u.clone());
+                    }
+                    units_by_mod.entry(mid).or_default().push(u);
+                }
+            }
+
+        // Modules
+        let mut modules = Vec::new();
+        let mut mod_scores = Vec::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT id, no, name, diag_score FROM modules WHERE course_id = ?1 ORDER BY no ASC")
+            && let Ok(rows) = stmt.query_map(params![cid], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            }) {
+                for (mid, no, name, diag) in rows.flatten() {
+                    let munits = units_by_mod.remove(&mid).unwrap_or_default();
+                    let mscore_opt: Option<f64> = if !munits.is_empty() {
+                        let sum: f64 = munits.iter().map(|u| u["score"].as_f64().unwrap_or(0.0)).sum();
+                        Some(sum / munits.len() as f64)
+                    } else {
+                        diag.map(|d| d as f64)
+                    };
+                    mod_scores.push(mscore_opt.unwrap_or(0.0));
+                    modules.push(json!({
+                        "id": mid,
+                        "no": no,
+                        "name": name,
+                        "diag_score": diag,
+                        "score": mscore_opt.map(half_up),
+                        "units": munits,
+                    }));
+                }
+            }
+
+        let overall_raw = if mod_scores.is_empty() {
+            0.0
+        } else {
+            mod_scores.iter().sum::<f64>() / mod_scores.len() as f64
+        };
+        let overall = half_up(overall_raw);
+        let (lvl, lbl) = level_label(Some(overall_raw));
+
+        // Terms
+        let mut terms = Vec::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT id, term, meaning FROM terms WHERE course_id = ?1 ORDER BY id ASC")
+            && let Ok(rows) = stmt.query_map(params![cid], |r| {
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "term": r.get::<_, String>(1)?,
+                    "meaning": r.get::<_, String>(2)?,
+                }))
+            }) {
+                terms.extend(rows.flatten());
+            }
+
+        // Messages
+        let mut messages = Vec::new();
+        let message_count: i64 = if with_messages {
+            0
+        } else {
+            conn.query_row("SELECT COUNT(*) FROM messages WHERE course_id = ?1", params![cid], |r| r.get(0))
+                .unwrap_or(0)
+        };
+        if with_messages
+            && let Ok(mut stmt) = conn.prepare(
+                "SELECT id, role, content, provider, model, meta_json, created_at FROM messages WHERE course_id = ?1 ORDER BY id ASC",
+            )
+                && let Ok(rows) = stmt.query_map(params![cid], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "role": r.get::<_, String>(1)?,
+                        "content": r.get::<_, String>(2)?,
+                        "provider": r.get::<_, String>(3)?,
+                        "model": r.get::<_, String>(4)?,
+                        "meta_json": r.get::<_, String>(5)?,
+                        "created_at": r.get::<_, String>(6)?,
+                    }))
+                }) {
+                    messages.extend(rows.flatten());
+                }
+
+        if let Some(obj) = course_map.as_object_mut() {
+            obj.insert("modules".into(), json!(modules));
+            obj.insert("gaps".into(), json!(gaps));
+            obj.insert("open_gap_count".into(), json!(open_gap_count));
+            obj.insert("due_count".into(), json!(due_units.len()));
+            obj.insert("due_units".into(), json!(due_units));
+            obj.insert("terms".into(), json!(terms));
+            if with_messages {
+                obj.insert("messages".into(), json!(messages));
+            } else {
+                obj.insert("message_count".into(), json!(message_count));
+            }
+            obj.insert("overall".into(), json!(overall));
+            obj.insert("level".into(), json!(lvl));
+            obj.insert("level_label".into(), json!(lbl));
+            obj.insert("total_units".into(), json!(total_units));
+            obj.insert("mastered_units".into(), json!(mastered_units));
+            let owned;
+            let t = match tree {
+                Some(t) => t,
+                None => {
+                    owned = CourseTree::load(&conn);
+                    &owned
+                }
+            };
+            for (k, v) in t.fields(cid) {
+                obj.insert(k, v);
+            }
+        }
+
+        Some(course_map)
+    }
+
+    pub fn list_courses(&self) -> Vec<Value> {
+        let mut tree_opt = None;
+        let slugs: Vec<String> = {
+            let Ok(conn) = self.conn.lock() else { return vec![] };
+            tree_opt.replace(CourseTree::load(&conn));
+            let mut stmt = match conn.prepare("SELECT slug FROM courses ORDER BY updated_at DESC, id DESC") {
+                Ok(s) => s,
+                Err(_) => return vec![],
+            };
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .ok()
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default()
+        };
+        slugs
+            .into_iter()
+            .filter_map(|s| self.course_detail_with_tree(&s, false, tree_opt.as_ref()))
+            .collect()
+    }
+
+    pub fn set_focus(&self, slug: &str, unit_code: &str) -> Result<Value, String> {
+        {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let cid: i64 = conn
+                .query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+                .map_err(|_| format!("Course not found: {slug}"))?;
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM units WHERE course_id = ?1 AND unit_code = ?2",
+                    params![cid, unit_code],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if exists.is_none() {
+                return Err(format!("Unit not found: {unit_code}"));
+            }
+            conn.execute(
+                "UPDATE courses SET focus_unit = ?1, updated_at = ?2 WHERE id = ?3",
+                params![unit_code, now_iso(), cid],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.get_course_detail(slug).ok_or_else(|| "Course not found".into())
+    }
+
+    pub fn split_module(&self, slug: &str, module_no: i64, unit_names: &[String]) -> Result<Value, String> {
+        {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let (cid, focus_unit): (i64, Option<String>) = conn
+                .query_row("SELECT id, focus_unit FROM courses WHERE slug = ?1", params![slug], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .map_err(|_| format!("Course not found: {slug}"))?;
+            let (mid, diag): (i64, Option<i64>) = conn
+                .query_row(
+                    "SELECT id, diag_score FROM modules WHERE course_id = ?1 AND no = ?2",
+                    params![cid, module_no],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|_| format!("Module {module_no} not found"))?;
+            let existing: i64 = conn
+                .query_row("SELECT COUNT(*) FROM units WHERE module_id = ?1", params![mid], |r| r.get(0))
+                .unwrap_or(0);
+            let base = diag.unwrap_or(10);
+            let mut first_code: Option<String> = None;
+            for (idx, uname) in unit_names.iter().enumerate() {
+                let ucode = format!("{module_no}.{}", existing + idx as i64 + 1);
+                if first_code.is_none() {
+                    first_code = Some(ucode.clone());
+                }
+                conn.execute(
+                    "INSERT INTO units(course_id, module_id, unit_code, name, score) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![cid, mid, ucode, uname.trim(), base],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if focus_unit.is_none() {
+                if let Some(fc) = first_code {
+                    let _ = conn.execute(
+                        "UPDATE courses SET focus_unit = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![fc, now_iso(), cid],
+                    );
+                }
+            } else {
+                let _ = conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![now_iso(), cid]);
+            }
+        }
+        self.get_course_detail(slug).ok_or_else(|| "Course not found".into())
+    }
+
+    pub fn add_term(&self, slug: &str, term: &str, meaning: &str) -> Result<Value, String> {
+        {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let cid: i64 = conn
+                .query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+                .map_err(|_| format!("Course not found: {slug}"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO terms(course_id, term, meaning) VALUES (?1, ?2, ?3)",
+                params![cid, term.trim(), meaning.trim()],
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![now_iso(), cid]);
+        }
+        self.get_course_detail(slug).ok_or_else(|| "Course not found".into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_course_settings(
+        &self,
+        slug: &str,
+        tone: Option<&str>,
+        target: Option<i64>,
+        minutes: Option<i64>,
+        language: Option<&str>,
+        category: Option<&str>,
+        parent: Option<&str>,
+    ) -> Result<Value, String> {
+        {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let cid: i64 = conn
+                .query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+                .map_err(|_| format!("Course not found: {slug}"))?;
+            // Validate the re-parenting first so a rejected request changes nothing.
+            let new_parent: Option<Option<i64>> = match parent.map(str::trim) {
+                None => None,
+                Some("") => Some(None),
+                Some(pslug) => {
+                    let pid: i64 = conn
+                        .query_row("SELECT id FROM courses WHERE slug = ?1", params![pslug], |r| r.get(0))
+                        .map_err(|_| format!("Parent course not found: {pslug}"))?;
+                    if pid == cid {
+                        return Err("A course cannot be its own parent".into());
+                    }
+                    if CourseTree::load(&conn).ancestors(pid).contains(&cid) {
+                        return Err("Cannot move a course under one of its own descendants".into());
+                    }
+                    Some(Some(pid))
+                }
+            };
+            if let Some(np) = new_parent {
+                let _ = conn.execute("UPDATE courses SET parent_id = ?1 WHERE id = ?2", params![np, cid]);
+            }
+            if let Some(t) = tone
+                && matches!(t, "strict" | "balanced" | "gentle") {
+                    let _ = conn.execute("UPDATE courses SET tone = ?1 WHERE id = ?2", params![t, cid]);
+                }
+            if let Some(tgt) = target {
+                let _ = conn.execute("UPDATE courses SET target = ?1 WHERE id = ?2", params![tgt.clamp(50, 100), cid]);
+            }
+            if let Some(m) = minutes {
+                let _ = conn.execute("UPDATE courses SET minutes = ?1 WHERE id = ?2", params![m.clamp(5, 240), cid]);
+            }
+            if let Some(lang) = language
+                && !lang.trim().is_empty() {
+                    let _ = conn.execute("UPDATE courses SET language = ?1 WHERE id = ?2", params![lang.trim(), cid]);
+                }
+            if let Some(cat) = category
+                && !cat.trim().is_empty() {
+                    let _ = conn.execute("UPDATE courses SET category = ?1 WHERE id = ?2", params![cat.trim(), cid]);
+                }
+            let _ = conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![now_iso(), cid]);
+        }
+        self.get_course_detail(slug).ok_or_else(|| "Course not found".into())
+    }
+
+    // ---------- Mastery Scoring Engine ----------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_answer(
+        &self,
+        slug: &str,
+        unit_code: &str,
+        result: &str,
+        kind: &str,
+        note: &str,
+        gap_text: Option<&str>,
+        gap_id: Option<i64>,
+    ) -> Result<Value, String> {
+        let (before, after, notes) = {
+            let guard = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
+            let conn: &Connection = &tx;
+            let cid: i64 = conn
+                .query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+                .map_err(|_| format!("Course not found: {slug}"))?;
+            let (uid, before, mut interval, mut due, mut wrong_count, mut apply_ok, mut offfocus_ok, mut edge_ok, mut teach_ok): (
+                i64,
+                i64,
+                Option<i64>,
+                Option<String>,
+                i64,
+                bool,
+                bool,
+                bool,
+                bool,
+            ) = conn
+                .query_row(
+                    r#"SELECT id, score, interval_days, due_date, wrong_count, apply_ok, offfocus_ok, edge_ok, teach_ok
+                       FROM units WHERE course_id = ?1 AND unit_code = ?2"#,
+                    params![cid, unit_code],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get::<_, i64>(5)? != 0,
+                            r.get::<_, i64>(6)? != 0,
+                            r.get::<_, i64>(7)? != 0,
+                            r.get::<_, i64>(8)? != 0,
+                        ))
+                    },
+                )
+                .map_err(|_| format!("Unit {unit_code} not found"))?;
+
+            let good = matches!(result, "correct" | "fast");
+            let mut effective_kind = kind.to_string();
+            let delta: i64 = if result == "correct" {
+                10
+            } else if result == "fast" {
+                if effective_kind == "check" {
+                    effective_kind = "apply".to_string();
+                }
+                20
+            } else if result == "hint" {
+                5
+            } else if let Some(rest) = result.strip_prefix("partial:") {
+                let parts: Vec<&str> = rest.split('/').collect();
+                if parts.len() != 2 {
+                    return Err("Invalid partial:K/N".into());
+                }
+                let k: i64 = parts[0].parse().map_err(|_| "Invalid K".to_string())?;
+                let n: i64 = parts[1].parse().map_err(|_| "Invalid N".to_string())?;
+                if !(0 < k && k < n) {
+                    return Err("partial:K/N requires 0 < K < N".into());
+                }
+                half_up(10.0 * (k as f64) / (n as f64))
+            } else if result == "wrong" {
+                if effective_kind == "review" { -20 } else { -10 }
+            } else if result == "tell" {
+                -5
+            } else {
+                return Err(format!("Unknown result: {result}"));
+            };
+
+            if good && matches!(effective_kind.as_str(), "apply" | "lab" | "surprise" | "review" | "edge") {
+                apply_ok = true;
+            }
+            if good && matches!(effective_kind.as_str(), "surprise" | "review") {
+                offfocus_ok = true;
+            }
+            if good && effective_kind == "edge" {
+                edge_ok = true;
+            }
+            if good && effective_kind == "teachback" {
+                teach_ok = true;
+            }
+
+            let t_dt = today_date();
+            let t_iso = t_dt.format("%Y-%m-%d").to_string();
+            let mut notes = Vec::new();
+            let needs_gap = result == "wrong" || result.starts_with("partial:");
+
+            // Open gaps of this unit, oldest first: (id, text).
+            let open_list: Vec<(i64, String)> = {
+                let mut stmt = conn
+                    .prepare("SELECT id, text FROM gaps WHERE course_id = ?1 AND unit_code = ?2 AND status = 'open' ORDER BY id ASC")
+                    .map_err(|e| e.to_string())?;
+                stmt.query_map(params![cid, unit_code], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| e.to_string())?
+                    .flatten()
+                    .collect()
+            };
+            // The gap this answer advances (good) or resets (bad).
+            let mut target_gap: Option<i64> = gap_id;
+            if gap_id.is_none() {
+                if good {
+                    target_gap = open_list.first().map(|g| g.0);
+                } else if needs_gap {
+                    let supplied = gap_text.map(str::trim).filter(|s| !s.is_empty());
+                    let matching = supplied
+                        .and_then(|t| open_list.iter().find(|g| g.1.trim().eq_ignore_ascii_case(t)))
+                        .map(|g| g.0);
+                    if matching.is_some() {
+                        target_gap = matching;
+                    } else if supplied.is_none() && !open_list.is_empty() {
+                        target_gap = open_list.first().map(|g| g.0);
+                    } else {
+                        let gtxt = supplied
+                            .or_else(|| if !note.trim().is_empty() { Some(note.trim()) } else { None })
+                            .unwrap_or("Needs deeper explanation");
+                        conn.execute(
+                            "INSERT INTO gaps(course_id, unit_code, text, opened_at, hits, status) VALUES (?1, ?2, ?3, ?4, 0, 'open')",
+                            params![cid, unit_code, gtxt, t_iso],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        notes.push(format!("gap #{} opened", conn.last_insert_rowid()));
+                    }
+                }
+            }
+
+            if let Some(gid) = target_gap {
+                let hits_opt: Option<i64> = conn
+                    .query_row(
+                        "SELECT hits FROM gaps WHERE id = ?1 AND course_id = ?2 AND unit_code = ?3 AND status = 'open'",
+                        params![gid, cid, unit_code],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .unwrap_or(None);
+                if let Some(hits) = hits_opt {
+                    if good {
+                        let next_hits = hits + 1;
+                        if next_hits >= 2 {
+                            let _ = conn.execute(
+                                "UPDATE gaps SET hits = ?1, status = 'closed', closed_at = ?2 WHERE id = ?3",
+                                params![next_hits, t_iso, gid],
+                            );
+                            notes.push(format!("gap #{gid} closed"));
+                        } else {
+                            let _ = conn.execute("UPDATE gaps SET hits = ?1 WHERE id = ?2", params![next_hits, gid]);
+                            notes.push(format!("gap #{gid}: 1 of 2"));
+                        }
+                    } else {
+                        let _ = conn.execute("UPDATE gaps SET hits = 0 WHERE id = ?1", params![gid]);
+                        notes.push(format!("gap #{gid}: reset to 0 of 2"));
+                    }
+                }
+            }
+
+            if result == "wrong" {
+                wrong_count += 1;
+                if wrong_count >= 3 {
+                    notes.push("3 wrong answers: consider splitting unit".into());
+                }
+            }
+
+            let open_gaps: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM gaps WHERE course_id = ?1 AND unit_code = ?2 AND status = 'open'",
+                    params![cid, unit_code],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+
+            let lim = unit_cap(apply_ok, offfocus_ok, edge_ok, teach_ok, open_gaps);
+            let upper = if delta > 0 { lim.max(before) } else { 100 };
+            let after = (before + delta).min(upper).max(0);
+            if delta > 0 && before + delta > after {
+                notes.push(format!("held at {after} ({})", held_label(lim).unwrap_or("")));
+            }
+
+            if effective_kind == "review" {
+                if good {
+                    let pos = interval.and_then(|iv| LADDER.iter().position(|&x| x == iv));
+                    let next_iv = match pos {
+                        Some(i) => LADDER[(i + 1).min(LADDER.len() - 1)],
+                        None => LADDER[0],
+                    };
+                    interval = Some(next_iv);
+                    let next_due = (t_dt + Duration::days(next_iv)).format("%Y-%m-%d").to_string();
+                    notes.push(format!("review passed, next {next_due}"));
+                    due = Some(next_due);
+                } else {
+                    interval = Some(1);
+                    let next_due = (t_dt + Duration::days(1)).format("%Y-%m-%d").to_string();
+                    notes.push(format!("review failed, next {next_due}"));
+                    due = Some(next_due);
+                }
+            } else if interval.is_none() && after >= 60 {
+                interval = Some(1);
+                let next_due = (t_dt + Duration::days(1)).format("%Y-%m-%d").to_string();
+                notes.push(format!("first review {next_due}"));
+                due = Some(next_due);
+            }
+
+            conn.execute(
+                r#"UPDATE units SET score = ?1, interval_days = ?2, due_date = ?3, wrong_count = ?4,
+                                    apply_ok = ?5, offfocus_ok = ?6, edge_ok = ?7, teach_ok = ?8
+                   WHERE id = ?9"#,
+                params![
+                    after,
+                    interval,
+                    due,
+                    wrong_count,
+                    if apply_ok { 1 } else { 0 },
+                    if offfocus_ok { 1 } else { 0 },
+                    if edge_ok { 1 } else { 0 },
+                    if teach_ok { 1 } else { 0 },
+                    uid,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = conn.execute(
+                "INSERT INTO evidence(course_id, entry, created_at) VALUES (?1, ?2, ?3)",
+                params![
+                    cid,
+                    format!("{t_iso} {unit_code} {before}->{after} ({effective_kind}, {result}): {note}"),
+                    now_iso(),
+                ],
+            );
+            let _ = conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![now_iso(), cid]);
+            tx.commit().map_err(|e| e.to_string())?;
+            (before, after, notes)
+        };
+
+        let course = self.get_course_detail(slug).ok_or_else(|| "Course not found".to_string())?;
+        Ok(json!({
+            "unit_code": unit_code,
+            "before": before,
+            "after": after,
+            "delta": after - before,
+            "notes": notes,
+            "course": course,
+        }))
+    }
+
+    // ---------- Chat Messages ----------
+
+    pub fn add_message(
+        &self,
+        slug: &str,
+        role: &str,
+        content: &str,
+        provider: &str,
+        model: &str,
+        meta: &Value,
+    ) -> Result<Value, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let cid: i64 = conn
+            .query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+            .map_err(|_| format!("Course not found: {slug}"))?;
+        let ts = now_iso();
+        let meta_json = serde_json::to_string(meta).unwrap_or_else(|_| "{}".into());
+        conn.execute(
+            "INSERT INTO messages(course_id, role, content, provider, model, meta_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![cid, role, content, provider, model, meta_json, ts],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = conn.last_insert_rowid();
+        let _ = conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![ts, cid]);
+        Ok(json!({
+            "id": id,
+            "role": role,
+            "content": content,
+            "provider": provider,
+            "model": model,
+            "meta_json": meta_json,
+            "created_at": ts,
+        }))
+    }
+
+    pub fn clear_messages(&self, slug: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        if let Ok(cid) = conn.query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get::<_, i64>(0)) {
+            let _ = conn.execute("DELETE FROM messages WHERE course_id = ?1", params![cid]);
+        }
+        Ok(())
+    }
+
+    // ---------- Habits & Pomodoro ----------
+
+    pub fn list_habits(&self) -> Vec<Value> {
+        let Ok(conn) = self.conn.lock() else { return vec![] };
+        let t = today_date();
+        let t_iso = t.format("%Y-%m-%d").to_string();
+        let last7: Vec<NaiveDate> = (0..7).rev().map(|i| t - Duration::days(i)).collect();
+
+        let mut logs_by_habit: HashMap<i64, HashSet<String>> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT habit_id, log_date FROM habit_logs")
+            && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                for (hid, d) in rows.flatten() {
+                    logs_by_habit.entry(hid).or_default().insert(d);
+                }
+            }
+
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT id, title, color, created_at FROM habits ORDER BY id ASC")
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            }) {
+                for (id, title, color, created_at) in rows.flatten() {
+                    let dates = logs_by_habit.get(&id);
+                    let has_date = |iso: &str| dates.map(|s| s.contains(iso)).unwrap_or(false);
+                    let completed_today = has_date(&t_iso);
+                    let mut streak = 0i64;
+                    let mut cursor = if completed_today { t } else { t - Duration::days(1) };
+                    while has_date(&cursor.format("%Y-%m-%d").to_string()) {
+                        streak += 1;
+                        cursor -= Duration::days(1);
+                    }
+                    let days_json: Vec<Value> = last7
+                        .iter()
+                        .map(|d| {
+                            let iso = d.format("%Y-%m-%d").to_string();
+                            let lbl = d.format("%a").to_string().chars().next().unwrap_or('D').to_string();
+                            json!({ "date": iso, "label": lbl, "done": has_date(&iso) })
+                        })
+                        .collect();
+                    out.push(json!({
+                        "id": id,
+                        "title": title,
+                        "color": color,
+                        "created_at": created_at,
+                        "completed_today": completed_today,
+                        "streak": streak,
+                        "total_days": dates.map(|s| s.len()).unwrap_or(0),
+                        "last_7_days": days_json,
+                    }));
+                }
+            }
+        out
+    }
+
+    pub fn create_habit(&self, title: &str, color: &str) -> Result<Value, String> {
+        if title.trim().is_empty() {
+            return Err("Habit title is required".into());
+        }
+        {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            conn.execute(
+                "INSERT INTO habits(title, color, created_at) VALUES (?1, ?2, ?3)",
+                params![title.trim(), if color.trim().is_empty() { "#7C3AED" } else { color.trim() }, now_iso()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(json!({ "habits": self.list_habits() }))
+    }
+
+    pub fn toggle_habit(&self, habit_id: i64, date_opt: Option<&str>) -> Result<Value, String> {
+        let d_iso = date_opt.map(|s| s.to_string()).unwrap_or_else(today_iso);
+        {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM habit_logs WHERE habit_id = ?1 AND log_date = ?2",
+                    params![habit_id, d_iso],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(lid) = existing {
+                conn.execute("DELETE FROM habit_logs WHERE id = ?1", params![lid])
+                    .map_err(|e| e.to_string())?;
+            } else {
+                conn.execute(
+                    "INSERT INTO habit_logs(habit_id, log_date) VALUES (?1, ?2)",
+                    params![habit_id, d_iso],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(json!({ "habits": self.list_habits() }))
+    }
+
+    pub fn delete_habit(&self, habit_id: i64) -> Result<Value, String> {
+        {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            conn.execute("DELETE FROM habits WHERE id = ?1", params![habit_id])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(json!({ "habits": self.list_habits() }))
+    }
+
+    pub fn log_pomodoro(&self, mode: &str, duration_minutes: i64, course_slug: &str) -> Result<Value, String> {
+        let mode = if matches!(mode, "sprint" | "focus" | "deep") { mode } else { "focus" };
+        {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            conn.execute(
+                "INSERT INTO pomodoro_sessions(course_slug, mode, duration_minutes, completed_at) VALUES (?1, ?2, ?3, ?4)",
+                params![course_slug, mode, duration_minutes.max(1), now_iso()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(self.get_pomodoro_stats())
+    }
+
+    pub fn get_pomodoro_stats(&self) -> Value {
+        let Ok(conn) = self.conn.lock() else {
+            return json!({"today_count": 0, "today_minutes": 0, "total_count": 0, "total_minutes": 0});
+        };
+        let prefix = format!("{}%", today_iso());
+        let (tc, tm): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(duration_minutes), 0) FROM pomodoro_sessions WHERE mode IN ('sprint', 'focus', 'deep') AND completed_at LIKE ?1",
+                params![prefix],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        let (all_c, all_m): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(duration_minutes), 0) FROM pomodoro_sessions WHERE mode IN ('sprint', 'focus', 'deep')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        json!({
+            "today_count": tc,
+            "today_minutes": tm,
+            "total_count": all_c,
+            "total_minutes": all_m,
+        })
+    }
+
+    // ---------- Export & activity ----------
+
+    /// Anki export rows: (terms as (term, meaning), open gaps as (unit_code, unit_name, text)).
+    #[allow(clippy::type_complexity)]
+    pub fn export_rows(&self, slug: &str) -> Option<(Vec<(String, String)>, Vec<(String, String, String)>)> {
+        let conn = self.conn.lock().ok()?;
+        let cid: i64 = conn
+            .query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+            .optional()
+            .ok()??;
+        let mut terms = Vec::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT term, meaning FROM terms WHERE course_id = ?1 ORDER BY id ASC")
+            && let Ok(rows) = stmt.query_map(params![cid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                terms.extend(rows.flatten());
+            }
+        let mut gaps = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT g.unit_code, COALESCE(u.name, ''), g.text FROM gaps g \
+             LEFT JOIN units u ON u.course_id = g.course_id AND u.unit_code = g.unit_code \
+             WHERE g.course_id = ?1 AND g.status = 'open' ORDER BY g.id ASC",
+        )
+            && let Ok(rows) = stmt.query_map(params![cid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            }) {
+                gaps.extend(rows.flatten());
+            }
+        Some((terms, gaps))
+    }
+
+    /// Per-day activity for the last `days` days (clamped 7..=730), oldest first, zeros included.
+    pub fn get_activity(&self, days: i64) -> Value {
+        let days = days.clamp(7, 730);
+        let today = today_date();
+        let start = today - Duration::days(days - 1);
+        let start_iso = start.format("%Y-%m-%d").to_string();
+        let mut raw: HashMap<String, [i64; 4]> = HashMap::new(); // focus_min, habits, answers, sessions
+        if let Ok(conn) = self.conn.lock() {
+            let mut run = |sql: &str, slot: usize, with_minutes: bool| {
+                if let Ok(mut stmt) = conn.prepare(sql)
+                    && let Ok(rows) = stmt.query_map(params![start_iso], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                    }) {
+                        for (d, n, m) in rows.flatten() {
+                            let e = raw.entry(d).or_default();
+                            e[slot] += n;
+                            if with_minutes {
+                                e[0] += m;
+                            }
+                        }
+                    }
+            };
+            run(
+                "SELECT substr(completed_at,1,10) d, COUNT(*), COALESCE(SUM(duration_minutes),0) FROM pomodoro_sessions \
+                 WHERE mode IN ('sprint','focus','deep') AND substr(completed_at,1,10) >= ?1 GROUP BY d",
+                3,
+                true,
+            );
+            run(
+                "SELECT log_date, COUNT(*), 0 FROM habit_logs WHERE log_date >= ?1 GROUP BY log_date",
+                1,
+                false,
+            );
+            run(
+                "SELECT substr(created_at,1,10) d, COUNT(*), 0 FROM evidence \
+                 WHERE entry NOT LIKE '%course created' AND substr(created_at,1,10) >= ?1 GROUP BY d",
+                2,
+                false,
+            );
+        }
+        build_activity(days, today, &raw)
+    }
+
+    // ---------- Dashboard ----------
+
+    pub fn get_dashboard(&self) -> Value {
+        let courses = self.list_courses();
+        let goals = self.list_goals(&courses);
+        let habits = self.list_habits();
+        let pomodoro = self.get_pomodoro_stats();
+
+        let is_container = |c: &Value| c["is_container"].as_bool().unwrap_or(false);
+        let learnable: Vec<&Value> = courses.iter().filter(|c| !is_container(c)).collect();
+        let active_courses = learnable.len();
+        let overall_mastery = if active_courses > 0 {
+            let sum: f64 = learnable.iter().map(|c| c["overall"].as_f64().unwrap_or(0.0)).sum();
+            half_up(sum / active_courses as f64)
+        } else {
+            0
+        };
+        let mastered_courses = learnable
+            .iter()
+            .filter(|c| c["overall"].as_i64().unwrap_or(0) >= c["target"].as_i64().unwrap_or(80))
+            .count();
+        let reviews_due: i64 = courses.iter().map(|c| c["due_count"].as_i64().unwrap_or(0)).sum();
+        let open_gaps: i64 = courses.iter().map(|c| c["open_gap_count"].as_i64().unwrap_or(0)).sum();
+        let terms_learned: usize = courses
+            .iter()
+            .map(|c| c["terms"].as_array().map(|a| a.len()).unwrap_or(0))
+            .sum();
+
+        // Group courses by category
+        let mut cat_map: HashMap<String, Vec<f64>> = HashMap::new();
+        for c in learnable.iter().copied() {
+            let cat = c["category"]
+                .as_str()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("General")
+                .to_string();
+            cat_map
+                .entry(cat)
+                .or_default()
+                .push(c["overall"].as_f64().unwrap_or(0.0));
+        }
+        let mut categories: Vec<Value> = cat_map
+            .into_iter()
+            .map(|(name, scores)| {
+                let avg = if scores.is_empty() {
+                    0
+                } else {
+                    half_up(scores.iter().sum::<f64>() / scores.len() as f64)
+                };
+                json!({ "name": name, "course_count": scores.len(), "overall": avg })
+            })
+            .collect();
+        categories.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+
+        json!({
+            "stats": {
+                "overall_mastery": overall_mastery,
+                "active_courses": active_courses,
+                "mastered_courses": mastered_courses,
+                "reviews_due": reviews_due,
+                "open_gaps": open_gaps,
+                "terms_learned": terms_learned,
+            },
+            "categories": categories,
+            "goals": goals,
+            "courses": courses,
+            "habits": habits,
+            "pomodoro": pomodoro,
+        })
+    }
+}
+
+/// Builds the activity JSON from per-date `[focus_minutes, habits, answers, sessions]` counters.
+pub fn build_activity(days: i64, today: NaiveDate, raw: &HashMap<String, [i64; 4]>) -> Value {
+    let mut out = Vec::new();
+    let mut totals = Vec::new();
+    for i in (0..days).rev() {
+        let d = today - Duration::days(i);
+        let iso = d.format("%Y-%m-%d").to_string();
+        let c = raw.get(&iso).copied().unwrap_or([0; 4]);
+        let total = c[1] + c[2] + c[3];
+        totals.push(total);
+        out.push(json!({
+            "date": iso, "focus_minutes": c[0], "habits": c[1], "answers": c[2], "total": total,
+        }));
+    }
+    let active_days = totals.iter().filter(|t| **t > 0).count();
+    let mut idx = totals.len();
+    if idx > 0 && totals[idx - 1] == 0 {
+        idx -= 1;
+    }
+    let mut streak = 0;
+    while idx > 0 && totals[idx - 1] > 0 {
+        streak += 1;
+        idx -= 1;
+    }
+    json!({ "days": out, "streak": streak, "active_days": active_days })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db() -> AristotleDB {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "aristotle_rust_test_{}_{}_{}.db",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        AristotleDB::open(Some(p)).unwrap()
+    }
+
+    #[test]
+    fn test_scoring_caps_and_gaps() {
+        let db = temp_db();
+        let c = db
+            .create_course(
+                "Rust Async",
+                "English",
+                "Backend",
+                "Systems",
+                80,
+                "balanced",
+                45,
+                None,
+                &[ModuleSeed {
+                    name: "Futures".into(),
+                    diag: Some(50),
+                    units: vec![UnitSeed {
+                        name: "Poll & Waker".into(),
+                        score: Some(50),
+                    }],
+                }],
+            )
+            .unwrap();
+        let slug = c["slug"].as_str().unwrap();
+
+        let r1 = db.record_answer(slug, "1.1", "correct", "check", "ok", None, None).unwrap();
+        assert_eq!(r1["after"].as_i64().unwrap(), 59);
+
+        let r2 = db.record_answer(slug, "1.1", "correct", "apply", "applied", None, None).unwrap();
+        assert_eq!(r2["after"].as_i64().unwrap(), 69);
+
+        let r3 = db
+            .record_answer(slug, "1.1", "wrong", "check", "missed", Some("Confused Pin"), None)
+            .unwrap();
+        assert_eq!(r3["after"].as_i64().unwrap(), 59);
+        assert_eq!(r3["course"]["open_gap_count"].as_i64().unwrap(), 1);
+    }
+
+    fn one_unit_course(db: &AristotleDB, score: i64) -> String {
+        let c = db
+            .create_course(
+                "Gap Test", "English", "", "Test", 80, "balanced", 45, None,
+                &[ModuleSeed {
+                    name: "M".into(),
+                    diag: Some(score),
+                    units: vec![UnitSeed { name: "U".into(), score: Some(score) }],
+                }],
+            )
+            .unwrap();
+        c["slug"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn test_gap_closes_without_gap_id() {
+        let db = temp_db();
+        let slug = one_unit_course(&db, 75);
+        // Unlock apply + off-focus so only the gap can hold the cap at 79.
+        let r = db.record_answer(&slug, "1.1", "correct", "surprise", "", None, None).unwrap();
+        assert_eq!(r["after"].as_i64().unwrap(), 85);
+        let r = db.record_answer(&slug, "1.1", "wrong", "check", "missed", Some("Confused Pin"), None).unwrap();
+        assert_eq!(r["after"].as_i64().unwrap(), 75);
+        assert_eq!(r["course"]["open_gap_count"].as_i64().unwrap(), 1);
+        let r = db.record_answer(&slug, "1.1", "correct", "check", "", None, None).unwrap();
+        assert_eq!(r["after"].as_i64().unwrap(), 79, "held by open gap");
+        assert_eq!(r["course"]["open_gap_count"].as_i64().unwrap(), 1);
+        let r = db.record_answer(&slug, "1.1", "correct", "check", "", None, None).unwrap();
+        assert_eq!(r["course"]["open_gap_count"].as_i64().unwrap(), 0, "gap closed");
+        assert_eq!(r["after"].as_i64().unwrap(), 89);
+    }
+
+    #[test]
+    fn test_repeated_wrong_no_duplicate_gaps() {
+        let db = temp_db();
+        let slug = one_unit_course(&db, 50);
+        db.record_answer(&slug, "1.1", "wrong", "check", "n1", Some("Confused Pin"), None).unwrap();
+        db.record_answer(&slug, "1.1", "wrong", "check", "n2", None, None).unwrap();
+        db.record_answer(&slug, "1.1", "wrong", "check", "n3", Some("confused pin"), None).unwrap();
+        let r = db.record_answer(&slug, "1.1", "partial:1/2", "check", "n4", Some(""), None).unwrap();
+        assert_eq!(r["course"]["gaps"].as_array().unwrap().len(), 1);
+        // A distinct gap text does open a second gap.
+        let r = db.record_answer(&slug, "1.1", "wrong", "check", "n5", Some("Other gap"), None).unwrap();
+        assert_eq!(r["course"]["gaps"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_wrong_resets_hits() {
+        let db = temp_db();
+        let slug = one_unit_course(&db, 50);
+        db.record_answer(&slug, "1.1", "wrong", "check", "", Some("g"), None).unwrap();
+        let r = db.record_answer(&slug, "1.1", "correct", "check", "", None, None).unwrap();
+        assert_eq!(r["course"]["gaps"][0]["hits"].as_i64().unwrap(), 1);
+        let r = db.record_answer(&slug, "1.1", "wrong", "check", "", None, None).unwrap();
+        assert_eq!(r["course"]["gaps"][0]["hits"].as_i64().unwrap(), 0);
+        assert_eq!(r["course"]["gaps"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_slugify_unicode() {
+        assert_eq!(slugify("Rust Async!"), "rust-async");
+        assert_eq!(slugify("Квантовая Механика"), "квантовая-механика");
+        assert_eq!(slugify("  !!! "), "course");
+        let db = temp_db();
+        let a = db.create_course("Алгебра", "Russian", "", "x", 80, "balanced", 45, None, &[]).unwrap();
+        let b = db.create_course("Геометрия", "Russian", "", "x", 80, "balanced", 45, None, &[]).unwrap();
+        assert_eq!(a["slug"].as_str().unwrap(), "алгебра");
+        assert_eq!(b["slug"].as_str().unwrap(), "геометрия");
+    }
+
+    #[test]
+    fn test_import_not_repeated_after_delete() {
+        let db = temp_db();
+        let dir = std::env::temp_dir().join(format!(
+            "aristotle_import_{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("legacy-one.json"),
+            r#"{"topic":"Legacy","modules":[{"no":1,"name":"M","units":[{"id":"1.1","name":"U"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(db.import_legacy_json_dir(Some(&dir)), vec!["legacy-one".to_string()]);
+        assert!(db.delete_course("legacy-one").unwrap());
+        assert!(db.import_legacy_json_dir(Some(&dir)).is_empty());
+        assert!(db.get_course_detail("legacy-one").is_none());
+    }
+
+    #[test]
+    fn test_list_courses_message_count() {
+        let db = temp_db();
+        let slug = one_unit_course(&db, 50);
+        db.add_message(&slug, "user", "hi", "", "", &json!({})).unwrap();
+        db.add_message(&slug, "assistant", "yo", "p", "m", &json!({})).unwrap();
+        let list = db.list_courses();
+        assert_eq!(list[0]["message_count"].as_i64().unwrap(), 2);
+        assert!(list[0].get("messages").is_none());
+        assert_eq!(db.get_course_detail(&slug).unwrap()["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_pomodoro_modes() {
+        let db = temp_db();
+        db.log_pomodoro("sprint", 15, "").unwrap();
+        db.log_pomodoro("deep", 50, "").unwrap();
+        let s = db.log_pomodoro("bogus", 25, "").unwrap();
+        assert_eq!(s["total_count"].as_i64().unwrap(), 3);
+        assert_eq!(s["total_minutes"].as_i64().unwrap(), 90);
+    }
+
+    #[test]
+    fn test_habits_and_pomodoro() {
+        let db = temp_db();
+        let habits = db.list_habits();
+        assert!(habits.len() >= 3);
+        let hid = habits[0]["id"].as_i64().unwrap();
+        let res = db.toggle_habit(hid, None).unwrap();
+        let first = &res["habits"].as_array().unwrap()[0];
+        assert!(first["completed_today"].as_bool().unwrap());
+        assert_eq!(first["streak"].as_i64().unwrap(), 1);
+
+        let pomo = db.log_pomodoro("focus", 25, "rust-async").unwrap();
+        assert_eq!(pomo["today_count"].as_i64().unwrap(), 1);
+        assert_eq!(pomo["today_minutes"].as_i64().unwrap(), 25);
+    }
+
+    #[test]
+    fn test_build_activity_streak() {
+        let today = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let mut raw = HashMap::new();
+        raw.insert("2026-03-09".to_string(), [25, 1, 2, 1]);
+        raw.insert("2026-03-08".to_string(), [0, 1, 0, 0]);
+        raw.insert("2026-03-05".to_string(), [0, 0, 1, 0]);
+        let v = build_activity(7, today, &raw);
+        let days = v["days"].as_array().unwrap();
+        assert_eq!(days.len(), 7);
+        assert_eq!(days[0]["date"], "2026-03-04");
+        assert_eq!(days[6]["date"], "2026-03-10");
+        assert_eq!(days[5]["total"], 4);
+        assert_eq!(days[5]["focus_minutes"], 25);
+        assert_eq!(v["streak"], 2);
+        assert_eq!(v["active_days"], 3);
+    }
+
+    #[test]
+    fn test_activity_and_export_db() {
+        let db = temp_db();
+        let c = db
+            .create_course("T", "English", "", "G", 80, "balanced", 45, None, &[ModuleSeed {
+                name: "M".into(),
+                diag: Some(50),
+                units: vec![UnitSeed { name: "U".into(), score: Some(50) }],
+            }])
+            .unwrap();
+        let slug = c["slug"].as_str().unwrap();
+        db.add_term(slug, "a, b", "смысл").unwrap();
+        db.record_answer(slug, "1.1", "wrong", "check", "missed", Some("gap!"), None).unwrap();
+        let (terms, gaps) = db.export_rows(slug).unwrap();
+        assert_eq!(terms.len(), 1);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].1, "U");
+        assert!(db.export_rows("nope").is_none());
+        db.log_pomodoro("focus", 25, slug).unwrap();
+        let a = db.get_activity(7);
+        assert_eq!(a["days"].as_array().unwrap().len(), 7);
+        assert!(a["streak"].as_i64().unwrap() >= 1);
+    }
+
+    fn mk(db: &AristotleDB, topic: &str, cat: &str, parent: Option<i64>, score: Option<i64>) -> Value {
+        let mods: Vec<ModuleSeed> = score
+            .map(|sc| {
+                vec![ModuleSeed {
+                    name: "M".into(),
+                    diag: Some(sc),
+                    units: vec![UnitSeed { name: "U".into(), score: Some(sc) }],
+                }]
+            })
+            .unwrap_or_default();
+        db.create_course_in(topic, "English", "", cat, 80, "balanced", 45, None, parent, &mods)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_hierarchy_fields_and_rollup() {
+        let db = temp_db();
+        let root = mk(&db, "Root", "Cat", None, None);
+        let rid = root["id"].as_i64().unwrap();
+        let a = mk(&db, "Kid A", "Cat", Some(rid), Some(40));
+        let b = mk(&db, "Kid B", "Cat", Some(rid), Some(80));
+        let aid = a["id"].as_i64().unwrap();
+        let grand = mk(&db, "Grand", "Cat", Some(aid), Some(60));
+        assert_eq!(grand["depth"], 2);
+        assert_eq!(grand["parent_slug"], "kid-a");
+        assert_eq!(grand["path"], json!([{"slug":"root","topic":"Root"},{"slug":"kid-a","topic":"Kid A"}]));
+        assert_eq!(grand["rollup"], grand["overall"]);
+        let root = db.get_course_detail("root").unwrap();
+        assert_eq!(root["depth"], 0);
+        assert_eq!(root["path"], json!([]));
+        assert_eq!(root["child_count"], 2);
+        assert_eq!(root["is_container"], true);
+        assert_eq!(root["overall"], 0);
+        // (40 + 60 + 80) / 3 = 60
+        assert_eq!(root["rollup"], 60);
+        let kids = root["children"].as_array().unwrap();
+        assert_eq!(kids[0]["slug"], "kid-a");
+        assert_eq!(kids[0]["overall"], 40);
+        assert_eq!(kids[0]["rollup"], 50);
+        assert_eq!(kids[0]["child_count"], 1);
+        assert_eq!(kids[1]["slug"], b["slug"]);
+        assert_eq!(kids[1]["rollup"], 80);
+        assert_eq!(kids[1]["target"], 80);
+        // list_courses agrees
+        let l = db.list_courses();
+        let lr = l.iter().find(|c| c["slug"] == "root").unwrap();
+        assert_eq!(lr["rollup"], 60);
+    }
+
+    #[test]
+    fn test_parent_cycles_detach_and_delete() {
+        let db = temp_db();
+        let r = mk(&db, "Root", "Cat", None, Some(50));
+        let a = mk(&db, "Kid", "Cat", r["id"].as_i64(), Some(50));
+        let _g = mk(&db, "Grand", "Cat", a["id"].as_i64(), Some(50));
+        let set = |slug: &str, p: &str| db.update_course_settings(slug, None, None, None, None, None, Some(p));
+        assert!(set("root", "root").unwrap_err().contains("own parent"));
+        assert!(set("root", "grand").unwrap_err().contains("descendants"));
+        assert!(set("root", "nope").unwrap_err().contains("not found"));
+        let d = set("grand", "").unwrap();
+        assert!(d["parent_id"].is_null());
+        assert_eq!(d["depth"], 0);
+        let moved = set("grand", "root").unwrap();
+        assert_eq!(moved["parent_slug"], "root");
+        db.delete_course("root").unwrap();
+        for s in ["kid", "grand"] {
+            let c = db.get_course_detail(s).unwrap();
+            assert!(c["parent_id"].is_null());
+            assert_eq!(c["depth"], 0);
+        }
+    }
+
+    #[test]
+    fn test_inherited_category_helper_and_dashboard_excludes_containers() {
+        let db = temp_db();
+        let r = mk(&db, "Folder", "Shared", None, None);
+        assert_eq!(db.course_id_category("folder").unwrap().1, "Shared");
+        mk(&db, "Leaf", "Shared", r["id"].as_i64(), Some(100));
+        let d = db.get_dashboard();
+        assert_eq!(d["stats"]["active_courses"], 1);
+        assert_eq!(d["stats"]["overall_mastery"], 100);
+        assert_eq!(d["stats"]["mastered_courses"], 1);
+        assert_eq!(d["categories"][0]["course_count"], 1);
+        assert_eq!(d["courses"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_migration_adds_parent_id() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let p = std::env::temp_dir().join(format!("aristotle_mig_{}_{nanos}.db", std::process::id()));
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(
+                "CREATE TABLE goals (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT DEFAULT '', target_date TEXT DEFAULT '', status TEXT DEFAULT 'active', created_at TEXT NOT NULL);
+                 CREATE TABLE courses (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT UNIQUE NOT NULL, topic TEXT NOT NULL, category TEXT DEFAULT 'General', language TEXT DEFAULT 'English', goal TEXT DEFAULT '', goal_id INTEGER REFERENCES goals(id) ON DELETE SET NULL, target INTEGER DEFAULT 80, tone TEXT DEFAULT 'balanced', minutes INTEGER DEFAULT 45, focus_unit TEXT DEFAULT NULL, status TEXT DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 INSERT INTO courses(slug, topic, created_at, updated_at) VALUES ('old', 'Old', 'x', 'x');",
+            )
+            .unwrap();
+        }
+        let db = AristotleDB::open(Some(p.clone())).unwrap();
+        let c = db.get_course_detail("old").unwrap();
+        assert!(c["parent_id"].is_null());
+        assert_eq!(c["depth"], 0);
+        let child = mk(&db, "New", "General", c["id"].as_i64(), Some(10));
+        assert_eq!(child["parent_slug"], "old");
+        drop(db);
+        // reopening is a no-op
+        AristotleDB::open(Some(p)).unwrap();
+    }
+}

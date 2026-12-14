@@ -1,0 +1,945 @@
+mod ai;
+mod db;
+
+use crate::ai::{
+    ChatTurn, build_tutor_system_prompt, call_llm, generate_course_outline, generate_goal_roadmap,
+    get_providers_status, is_valid_provider, parse_aristotle_update, refresh_gemini_models,
+};
+use crate::db::{AristotleDB, ModuleSeed};
+use axum::{
+    Json, Router,
+    extract::{Path as AxumPath, Query, Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{delete, get, post},
+};
+use reqwest::Client;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const INDEX_HTML: &str = include_str!("../static/index.html");
+const STYLES_CSS: &str = include_str!("../static/styles.css");
+const APP_JS: &str = include_str!("../static/app.js");
+
+struct AppState {
+    db: AristotleDB,
+    http: Client,
+}
+
+type SharedState = Arc<AppState>;
+
+fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+// ---------- Local-only guard (DNS rebinding + cross-site) ----------
+
+/// Hostname part of a Host header value (port stripped, IPv6 keeps its brackets).
+fn host_name(authority: &str) -> &str {
+    let a = authority.trim();
+    if a.starts_with('[') {
+        match a.find(']') {
+            Some(i) => &a[..=i],
+            None => a,
+        }
+    } else {
+        a.split(':').next().unwrap_or(a)
+    }
+}
+
+/// Private / link-local IPv4 literal or an mDNS `.local` name.
+fn is_lan_host(name: &str) -> bool {
+    if name.ends_with(".local") && name.len() > ".local".len() {
+        return true;
+    }
+    match name.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => ip.is_private() || ip.is_link_local(),
+        Err(_) => false,
+    }
+}
+
+/// Returns an error message when the request must be rejected.
+fn check_request_origin(host_hdr: Option<&str>, origin: Option<&str>, bind_host: &str) -> Result<(), &'static str> {
+    let Some(host) = host_hdr else {
+        return Err("Missing Host header");
+    };
+    let name = host_name(host).to_ascii_lowercase();
+    let bind = bind_host.trim().to_ascii_lowercase();
+    let bind = if bind.contains(':') && !bind.starts_with('[') { format!("[{bind}]") } else { bind };
+    let wildcard = matches!(bind.as_str(), "0.0.0.0" | "::" | "[::]");
+    if !(matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+        || name == bind
+        || (wildcard && is_lan_host(&name)))
+    {
+        return Err("Forbidden host");
+    }
+    if let Some(origin) = origin {
+        let rest = origin.split_once("://").map_or(origin, |(_, r)| r);
+        let origin_authority = rest.split('/').next().unwrap_or(rest);
+        if !origin_authority.eq_ignore_ascii_case(host.trim()) {
+            return Err("Cross-origin requests are not allowed");
+        }
+    }
+    Ok(())
+}
+
+async fn local_guard(State(bind_host): State<Arc<String>>, req: Request, next: Next) -> Response {
+    let host_hdr = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let origin = req.headers().get(header::ORIGIN).map(|v| v.to_str().unwrap_or("null").to_owned());
+    if let Err(msg) = check_request_origin(host_hdr.as_deref(), origin.as_deref(), &bind_host) {
+        return err_resp(StatusCode::FORBIDDEN, msg);
+    }
+    next.run(req).await
+}
+
+// ---------- Static UI ----------
+
+async fn serve_index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn serve_css() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLES_CSS)
+}
+
+async fn serve_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        APP_JS,
+    )
+}
+
+// ---------- Core API ----------
+
+async fn api_health() -> Json<Value> {
+    Json(json!({ "ok": true, "runtime": "rust" }))
+}
+
+async fn api_dashboard(State(st): State<SharedState>) -> Json<Value> {
+    Json(st.db.get_dashboard())
+}
+
+async fn api_providers(State(st): State<SharedState>) -> Json<Value> {
+    refresh_gemini_models(&st.http, &st.db).await;
+    Json(get_providers_status(&st.db))
+}
+
+async fn api_settings(State(st): State<SharedState>, Json(body): Json<Value>) -> Response {
+    if let Some(p) = body.get("active_provider").and_then(|v| v.as_str())
+        && matches!(p, "gemini" | "claude-cli" | "claude-api") {
+            let _ = st.db.set_setting("active_provider", p);
+        }
+    if let Some(m) = body.get("gemini_model").and_then(|v| v.as_str())
+        && !m.trim().is_empty() {
+            let _ = st.db.set_setting("gemini_model", m.trim());
+        }
+    if let Some(m) = body.get("claude_cli_model").and_then(|v| v.as_str())
+        && !m.trim().is_empty() {
+            let _ = st.db.set_setting("claude_cli_model", m.trim());
+        }
+    if let Some(m) = body.get("claude_model").and_then(|v| v.as_str())
+        && !m.trim().is_empty() {
+            let _ = st.db.set_setting("claude_model", m.trim());
+        }
+    if let Some(k) = body.get("gemini_api_key").and_then(|v| v.as_str())
+        && !k.trim().is_empty() {
+            let _ = st.db.set_setting("gemini_api_key", k.trim());
+        }
+    if let Some(k) = body.get("anthropic_api_key").and_then(|v| v.as_str())
+        && !k.trim().is_empty() {
+            let _ = st.db.set_setting("anthropic_api_key", k.trim());
+        }
+    for (flag, key) in [
+        ("clear_gemini_api_key", "gemini_api_key"),
+        ("clear_anthropic_api_key", "anthropic_api_key"),
+    ] {
+        if body.get(flag).and_then(|v| v.as_bool()).unwrap_or(false) {
+            let _ = st.db.set_setting(key, "");
+        }
+    }
+    // Per-task overrides: {"roles": {"learn": {"provider": "...", "model": "..."}, "plan": {...}}}
+    // An empty provider clears the override so the task follows the default provider again.
+    for role in ["learn", "plan"] {
+        let Some(cfg) = body.get("roles").and_then(|r| r.get(role)) else { continue };
+        let p = cfg.get("provider").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let m = cfg.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if p.is_empty() {
+            let _ = st.db.set_setting(&format!("{role}_provider"), "");
+            let _ = st.db.set_setting(&format!("{role}_model"), "");
+        } else if is_valid_provider(p) {
+            let _ = st.db.set_setting(&format!("{role}_provider"), p);
+            let _ = st.db.set_setting(&format!("{role}_model"), m);
+        }
+    }
+    refresh_gemini_models(&st.http, &st.db).await;
+    Json(get_providers_status(&st.db)).into_response()
+}
+
+// ---------- Courses ----------
+
+async fn api_list_courses(State(st): State<SharedState>) -> Json<Value> {
+    Json(json!({ "courses": st.db.list_courses() }))
+}
+
+async fn api_create_course(State(st): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let topic = body.get("topic").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if topic.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Topic is required");
+    }
+    let language = body.get("language").and_then(|v| v.as_str()).unwrap_or("Auto");
+    let goal = body.get("goal").and_then(|v| v.as_str()).unwrap_or("");
+    let mut category = body
+        .get("category")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let mut parent_id = None;
+    if let Some(pslug) = body.get("parent").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        match st.db.course_id_category(pslug) {
+            Some((pid, pcat)) => {
+                parent_id = Some(pid);
+                if category.is_empty() {
+                    category = pcat;
+                }
+            }
+            None => return err_resp(StatusCode::BAD_REQUEST, format!("Parent course not found: {pslug}")),
+        }
+    }
+    if category.is_empty() {
+        category = "General".into();
+    }
+    let target = body.get("target").and_then(|v| v.as_i64()).unwrap_or(80);
+    let tone = body.get("tone").and_then(|v| v.as_str()).unwrap_or("balanced");
+    let minutes = body.get("minutes").and_then(|v| v.as_i64()).unwrap_or(45);
+    let provider = body.get("provider").and_then(|v| v.as_str());
+    let model = body.get("model").and_then(|v| v.as_str());
+    let auto_gen = body.get("auto_generate").and_then(|v| v.as_bool()).unwrap_or(true);
+
+    let (modules, gen_source): (Vec<ModuleSeed>, String) = if let Some(mval) = body.get("modules") {
+        if let Ok(parsed) = serde_json::from_value::<Vec<ModuleSeed>>(mval.clone()) {
+            (parsed, "manual".into())
+        } else if auto_gen {
+            generate_course_outline(&st.http, &st.db, topic, goal, provider, model).await
+        } else {
+            (vec![], "manual".into())
+        }
+    } else if auto_gen {
+        generate_course_outline(&st.http, &st.db, topic, goal, provider, model).await
+    } else {
+        (vec![], "manual".into())
+    };
+
+    match st
+        .db
+        .create_course_in(topic, language, goal, &category, target, tone, minutes, None, parent_id, &modules)
+    {
+        Ok(course) => (
+            StatusCode::CREATED,
+            Json(json!({ "course": course, "generated_by": gen_source })),
+        )
+            .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_get_course(State(st): State<SharedState>, AxumPath(slug): AxumPath<String>) -> Response {
+    match st.db.get_course_detail(&slug) {
+        Some(c) => Json(c).into_response(),
+        None => err_resp(StatusCode::NOT_FOUND, "Course not found"),
+    }
+}
+
+async fn api_patch_course(
+    State(st): State<SharedState>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let tone = body.get("tone").and_then(|v| v.as_str());
+    let target = body.get("target").and_then(|v| v.as_i64());
+    let minutes = body.get("minutes").and_then(|v| v.as_i64());
+    let language = body.get("language").and_then(|v| v.as_str());
+    let category = body.get("category").and_then(|v| v.as_str());
+    let parent = body.get("parent").and_then(|v| v.as_str());
+    match st
+        .db
+        .update_course_settings(&slug, tone, target, minutes, language, category, parent)
+    {
+        Ok(c) => Json(c).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_delete_course(State(st): State<SharedState>, AxumPath(slug): AxumPath<String>) -> Response {
+    match st.db.delete_course(&slug) {
+        Ok(true) => Json(json!({ "deleted": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Course not found"),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_set_focus(
+    State(st): State<SharedState>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let unit_code = body.get("unit_code").and_then(|v| v.as_str()).unwrap_or("").trim();
+    match st.db.set_focus(&slug, unit_code) {
+        Ok(c) => Json(c).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_split_module(
+    State(st): State<SharedState>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let module_no = body.get("module_no").and_then(|v| v.as_i64()).unwrap_or(1);
+    let mut units: Vec<String> = body
+        .get("units")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if units.is_empty() {
+        let Some(course) = st.db.get_course_detail(&slug) else {
+            return err_resp(StatusCode::NOT_FOUND, "Course not found");
+        };
+        let mname = course["modules"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|m| m["no"].as_i64() == Some(module_no)))
+            .and_then(|m| m["name"].as_str())
+            .unwrap_or("Module");
+        units = vec![
+            format!("{mname}: Core Concept"),
+            format!("{mname}: Practical Application"),
+            format!("{mname}: Edge Cases & Trade-offs"),
+        ];
+    }
+
+    match st.db.split_module(&slug, module_no, &units) {
+        Ok(c) => Json(c).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_score(
+    State(st): State<SharedState>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let unit_code = body.get("unit_code").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let result = body.get("result").and_then(|v| v.as_str()).unwrap_or("correct").trim();
+    let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("check").trim();
+    let note = body.get("note").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let gap_text = body.get("gap_text").and_then(|v| v.as_str());
+    let gap_id = body.get("gap_id").and_then(|v| v.as_i64());
+
+    match st
+        .db
+        .record_answer(&slug, unit_code, result, kind, note, gap_text, gap_id)
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_add_term(
+    State(st): State<SharedState>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let term = body.get("term").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let meaning = body.get("meaning").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if term.is_empty() || meaning.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Both term and meaning are required");
+    }
+    match st.db.add_term(&slug, term, meaning) {
+        Ok(c) => Json(c).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_chat(
+    State(st): State<SharedState>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(course) = st.db.get_course_detail(&slug) else {
+        return err_resp(StatusCode::NOT_FOUND, "Course not found");
+    };
+    let user_text = body.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if user_text.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Message cannot be empty");
+    }
+    let provider = body.get("provider").and_then(|v| v.as_str());
+    let model = body.get("model").and_then(|v| v.as_str());
+
+    let mut history: Vec<ChatTurn> = course["messages"]
+        .as_array()
+        .map(|arr| {
+            let start = arr.len().saturating_sub(14);
+            arr[start..]
+                .iter()
+                .filter_map(|m| {
+                    let r = m["role"].as_str()?;
+                    let c = m["content"].as_str()?;
+                    if r == "user" || r == "assistant" {
+                        Some(ChatTurn { role: r.into(), content: c.into() })
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    history.push(ChatTurn { role: "user".into(), content: user_text.into() });
+
+    let system_prompt = build_tutor_system_prompt(&course);
+    let (raw_reply, prov_used, model_used) = match call_llm(&st.http, &st.db, &system_prompt, &history, provider, model, false, "learn").await {
+        Ok(res) => res,
+        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
+    };
+
+    // Persist the user message only now that the LLM call succeeded (no orphan on failure).
+    let user_msg = match st.db.add_message(&slug, "user", user_text, "", "", &json!({})) {
+        Ok(m) => m,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let (clean_reply, update_opt) = parse_aristotle_update(&raw_reply);
+    let mut applied = json!({});
+
+    if let Some(upd) = update_opt {
+        let unit_code = upd
+            .get("unit")
+            .and_then(|v| v.as_str())
+            .or_else(|| course["focus_unit"].as_str());
+        if let (Some(uc), Some(res_str)) = (unit_code, upd.get("result").and_then(|v| v.as_str())) {
+            let kind = upd.get("kind").and_then(|v| v.as_str()).unwrap_or("check");
+            let note = upd.get("note").and_then(|v| v.as_str()).unwrap_or("AI-graded answer");
+            let gap = upd.get("gap").and_then(|v| v.as_str());
+            let gap_id = upd.get("gap_id").and_then(|v| v.as_i64());
+            if let Ok(sr) = st.db.record_answer(&slug, uc, res_str, kind, note, gap, gap_id) {
+                applied["score"] = json!({
+                    "unit": sr["unit_code"],
+                    "before": sr["before"],
+                    "after": sr["after"],
+                    "delta": sr["delta"],
+                    "notes": sr["notes"],
+                });
+            }
+        }
+        if let Some(terms) = upd.get("terms").and_then(|v| v.as_array()) {
+            let mut saved = Vec::new();
+            for t in terms {
+                if let (Some(tw), Some(tm)) = (t.get("term").and_then(|v| v.as_str()), t.get("meaning").and_then(|v| v.as_str()))
+                    && st.db.add_term(&slug, tw, tm).is_ok() {
+                        saved.push(tw.to_string());
+                    }
+            }
+            if !saved.is_empty() {
+                applied["terms"] = json!(saved);
+            }
+        }
+    }
+
+    let assistant_msg = match st
+        .db
+        .add_message(&slug, "assistant", &clean_reply, &prov_used, &model_used, &applied)
+    {
+        Ok(m) => m,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let updated_course = st.db.get_course_detail(&slug).unwrap_or(course);
+    Json(json!({
+        "user_message": user_msg,
+        "assistant_message": assistant_msg,
+        "applied": applied,
+        "course": updated_course,
+    }))
+    .into_response()
+}
+
+async fn api_clear_chat(State(st): State<SharedState>, AxumPath(slug): AxumPath<String>) -> Json<Value> {
+    let _ = st.db.clear_messages(&slug);
+    Json(json!({ "cleared": true }))
+}
+
+// ---------- Goals ----------
+
+/// Creates the module-less container course that groups a goal's generated courses.
+fn make_container(
+    db: &AristotleDB,
+    title: &str,
+    category: &str,
+    language: &str,
+    target: i64,
+    goal_id: Option<i64>,
+) -> Option<Value> {
+    db.create_course(title, language, "", category, target, "balanced", 45, goal_id, &[]).ok()
+}
+
+async fn api_generate_goal(State(st): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if title.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Goal title is required");
+    }
+    let desc = body.get("description").and_then(|v| v.as_str()).unwrap_or("");
+    let target_date = body.get("target_date").and_then(|v| v.as_str()).unwrap_or("");
+    let language = body.get("language").and_then(|v| v.as_str()).unwrap_or("Auto");
+    let target = body.get("target").and_then(|v| v.as_i64()).unwrap_or(80);
+    let provider = body.get("provider").and_then(|v| v.as_str());
+    let model = body.get("model").and_then(|v| v.as_str());
+
+    let goal_rec = match st.db.create_goal(title, desc, target_date) {
+        Ok(g) => g,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let gid = goal_rec["id"].as_i64();
+
+    let (specs, gen_source) =
+        generate_goal_roadmap(&st.http, &st.db, title, desc, provider, model).await;
+
+    let parent = make_container(&st.db, title, "Roadmap", language, target, gid);
+    let parent_id = parent.as_ref().and_then(|p| p["id"].as_i64());
+    let mut created_courses = Vec::new();
+    for spec in specs {
+        if let Ok(c) = st.db.create_course_in(
+            &spec.topic,
+            language,
+            &spec.goal,
+            if parent_id.is_some() { "Roadmap" } else { &spec.category },
+            target,
+            "balanced",
+            45,
+            gid,
+            parent_id,
+            &spec.modules,
+        ) {
+            created_courses.push(c);
+        }
+    }
+
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "goal": goal_rec,
+            "parent": parent,
+            "courses": created_courses,
+            "generated_by": gen_source,
+        })),
+    )
+        .into_response()
+}
+
+// ---------- Anki export ----------
+
+/// One CSV field with RFC 4180 quoting.
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Builds the Anki CSV (BOM + header + terms + open gaps), CRLF line endings.
+/// RFC 5987 attr-char percent-encoding for a Content-Disposition `filename*` value.
+fn percent_encode_utf8(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn build_anki_csv(terms: &[(String, String)], gaps: &[(String, String, String)]) -> String {
+    let mut out = String::from("\u{feff}Front,Back,Tags\r\n");
+    for (t, m) in terms {
+        out.push_str(&format!("{},{},{}\r\n", csv_field(t), csv_field(m), "aristotle term"));
+    }
+    for (code, name, text) in gaps {
+        let front = format!("Unit {code}: {name}");
+        out.push_str(&format!("{},{},{}\r\n", csv_field(&front), csv_field(text), "aristotle gap"));
+    }
+    out
+}
+
+async fn api_export_csv(State(st): State<SharedState>, AxumPath(slug): AxumPath<String>) -> Response {
+    let Some((terms, gaps)) = st.db.export_rows(&slug) else {
+        return err_resp(StatusCode::NOT_FOUND, "Course not found");
+    };
+    let safe: String = slug
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    (
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            // ASCII fallback name plus the real (possibly Cyrillic) name per RFC 6266 / 5987.
+            (
+                header::CONTENT_DISPOSITION,
+                format!(
+                    "attachment; filename=\"{safe}-anki.csv\"; filename*=UTF-8''{}-anki.csv",
+                    percent_encode_utf8(&slug)
+                ),
+            ),
+        ],
+        build_anki_csv(&terms, &gaps),
+    )
+        .into_response()
+}
+
+// ---------- Activity ----------
+
+async fn api_activity(State(st): State<SharedState>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let days = q.get("days").and_then(|d| d.parse::<i64>().ok()).unwrap_or(365);
+    Json(st.db.get_activity(days))
+}
+
+// ---------- Onboarding ----------
+
+/// (pomodoro mode, theme) recommendation.
+fn recommend(minutes_per_day: i64, style: &str) -> (&'static str, &'static str) {
+    let pomodoro = if minutes_per_day < 30 {
+        "sprint"
+    } else if minutes_per_day >= 90 {
+        "deep"
+    } else {
+        "focus"
+    };
+    let theme = match style {
+        "gentle" => "parchment",
+        "strict" => "midnight",
+        _ => "violet",
+    };
+    (pomodoro, theme)
+}
+
+fn level_target(level: &str) -> i64 {
+    match level {
+        "beginner" => 80,
+        "advanced" => 90,
+        _ => 85,
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+fn goal_category(goal: &str) -> String {
+    let g = goal.trim();
+    if g.chars().count() <= 40 {
+        g.to_string()
+    } else {
+        format!("{}…", g.chars().take(39).collect::<String>().trim_end())
+    }
+}
+
+async fn api_onboarding(State(st): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let goal = body.get("goal").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if goal.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Goal is required");
+    }
+    let pick = |key: &str, allowed: &[&'static str], default: &'static str| -> &'static str {
+        let v = body.get(key).and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+        allowed.iter().find(|a| **a == v).copied().unwrap_or(default)
+    };
+    let level = pick("level", &["beginner", "intermediate", "advanced"], "intermediate");
+    let style = pick("style", &["strict", "balanced", "gentle"], "balanced");
+    let minutes_per_day = body.get("minutes_per_day").and_then(|v| v.as_i64()).unwrap_or(45);
+    let minutes = minutes_per_day.clamp(5, 240);
+    let language = body
+        .get("language")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Auto");
+
+    // Shown to the user on the goal card.
+    let summary = format!("{} level · {minutes} min/day · {style} style", capitalize(level));
+    // Sent to the planning model only.
+    let desc = format!(
+        "Level: {level}. Study time: {minutes} minutes per day. Teaching style: {style}. \
+         Size the roadmap (number of courses, depth, pacing) for this level and daily time budget."
+    );
+    let goal_rec = match st.db.create_goal(goal, &summary, "") {
+        Ok(g) => g,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let gid = goal_rec["id"].as_i64();
+    let (specs, gen_source) = generate_goal_roadmap(&st.http, &st.db, goal, &desc, None, None).await;
+
+    let category = goal_category(goal);
+    let parent = make_container(&st.db, goal, &category, language, level_target(level), gid);
+    let parent_id = parent.as_ref().and_then(|p| p["id"].as_i64());
+    let mut courses = Vec::new();
+    for spec in specs {
+        if let Ok(c) = st.db.create_course_in(
+            &spec.topic,
+            language,
+            &spec.goal,
+            // Group the whole roadmap under one sidebar category named after the goal.
+            &category,
+            level_target(level),
+            style,
+            minutes,
+            gid,
+            parent_id,
+            &spec.modules,
+        ) {
+            courses.push(c);
+        }
+    }
+
+    let existing: Vec<String> = st
+        .db
+        .list_habits()
+        .iter()
+        .filter_map(|h| h["title"].as_str().map(|t| t.trim().to_lowercase()))
+        .collect();
+    let mut habits = st.db.list_habits();
+    for (title, color) in [
+        (format!("Study {minutes_per_day} min today"), "#7C3AED"),
+        ("Clear due spaced reviews".to_string(), "#0891B2"),
+    ] {
+        if !existing.contains(&title.to_lowercase())
+            && let Ok(res) = st.db.create_habit(&title, color) {
+                habits = res["habits"].as_array().cloned().unwrap_or(habits);
+            }
+    }
+
+    let (pomodoro, theme) = recommend(minutes_per_day, style);
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "goal": goal_rec,
+            "parent": parent,
+            "courses": courses,
+            "generated_by": gen_source,
+            "habits": habits,
+            "recommend": { "pomodoro": pomodoro, "theme": theme },
+        })),
+    )
+        .into_response()
+}
+
+// ---------- Habits & Pomodoro ----------
+
+async fn api_list_habits(State(st): State<SharedState>) -> Json<Value> {
+    Json(json!({
+        "habits": st.db.list_habits(),
+        "pomodoro": st.db.get_pomodoro_stats(),
+    }))
+}
+
+async fn api_create_habit(State(st): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let color = body.get("color").and_then(|v| v.as_str()).unwrap_or("#7C3AED");
+    match st.db.create_habit(title, color) {
+        Ok(res) => (StatusCode::CREATED, Json(res)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_toggle_habit(
+    State(st): State<SharedState>,
+    AxumPath(id): AxumPath<i64>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let date_opt = body
+        .as_ref()
+        .and_then(|b| b.get("date"))
+        .and_then(|v| v.as_str());
+    match st.db.toggle_habit(id, date_opt) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_delete_habit(State(st): State<SharedState>, AxumPath(id): AxumPath<i64>) -> Response {
+    match st.db.delete_habit(id) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_pomodoro_complete(State(st): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("focus");
+    let duration = body.get("duration_minutes").and_then(|v| v.as_i64()).unwrap_or(25);
+    let slug = body.get("course_slug").and_then(|v| v.as_str()).unwrap_or("");
+    match st.db.log_pomodoro(mode, duration, slug) {
+        Ok(stats) => Json(json!({ "pomodoro": stats })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+// ---------- Main ----------
+
+fn fail_arg(msg: &str) -> ! {
+    eprintln!("[aristotle-rs] error: {msg}");
+    std::process::exit(2);
+}
+
+#[tokio::main]
+async fn main() {
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 3847;
+    let mut db_override: Option<PathBuf> = None;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--host" => {
+                match args.next() {
+                    Some(h) => host = h,
+                    None => fail_arg("--host requires a value"),
+                }
+            }
+            "--port" => {
+                match args.next().map(|p| p.parse::<u16>()) {
+                    Some(Ok(n)) => port = n,
+                    Some(Err(_)) => fail_arg("--port must be an integer between 0 and 65535"),
+                    None => fail_arg("--port requires a value"),
+                }
+            }
+            "--db" => {
+                if let Some(p) = args.next() {
+                    db_override = Some(PathBuf::from(p));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let db = AristotleDB::open(db_override).expect("Failed to initialize SQLite database");
+    let imported = db.import_legacy_json_dir(None);
+    if !imported.is_empty() {
+        println!("[aristotle-rs] Imported legacy JSON courses: {}", imported.join(", "));
+    }
+    println!("[aristotle-rs] SQLite DB: {}", db.db_path.display());
+
+    let state = Arc::new(AppState {
+        db,
+        http: Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .expect("HTTP client"),
+    });
+
+    let app = Router::new()
+        .route("/", get(serve_index))
+        .route("/index.html", get(serve_index))
+        .route("/styles.css", get(serve_css))
+        .route("/app.js", get(serve_js))
+        .route("/api/health", get(api_health))
+        .route("/api/dashboard", get(api_dashboard))
+        .route("/api/providers", get(api_providers))
+        .route("/api/settings", post(api_settings))
+        .route("/api/courses", get(api_list_courses).post(api_create_course))
+        .route(
+            "/api/courses/{slug}",
+            get(api_get_course).patch(api_patch_course).delete(api_delete_course),
+        )
+        .route("/api/courses/{slug}/focus", post(api_set_focus))
+        .route("/api/courses/{slug}/split", post(api_split_module))
+        .route("/api/courses/{slug}/score", post(api_score))
+        .route("/api/courses/{slug}/terms", post(api_add_term))
+        .route("/api/courses/{slug}/chat", post(api_chat).delete(api_clear_chat))
+        .route("/api/courses/{slug}/export.csv", get(api_export_csv))
+        .route("/api/activity", get(api_activity))
+        .route("/api/onboarding", post(api_onboarding))
+        .route("/api/goals/generate", post(api_generate_goal))
+        .route("/api/habits", get(api_list_habits).post(api_create_habit))
+        .route("/api/habits/{id}/toggle", post(api_toggle_habit))
+        .route("/api/habits/{id}", delete(api_delete_habit))
+        .route("/api/pomodoro/complete", post(api_pomodoro_complete))
+        .layer(middleware::from_fn_with_state(Arc::new(host.clone()), local_guard))
+        .with_state(state);
+
+    let addr: SocketAddr = format!("{host}:{port}").parse().expect("Invalid bind address");
+    println!("[aristotle-rs] Rust server running at http://{addr}");
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("Failed to bind port");
+    axum::serve(listener, app).await.expect("Server error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_allows_local_and_same_origin() {
+        assert!(check_request_origin(Some("localhost:3847"), None, "127.0.0.1").is_ok());
+        assert!(check_request_origin(Some("127.0.0.1:3847"), Some("http://127.0.0.1:3847"), "127.0.0.1").is_ok());
+        assert!(check_request_origin(Some("[::1]:3847"), Some("http://[::1]:3847"), "127.0.0.1").is_ok());
+        assert!(check_request_origin(Some("myhost.lan:3847"), Some("http://myhost.lan:3847"), "myhost.lan").is_ok());
+        assert!(check_request_origin(Some("[::1]:1"), None, "::1").is_ok());
+    }
+
+    #[test]
+    fn guard_rejects_rebinding_and_cross_site() {
+        assert!(check_request_origin(Some("evil.example"), None, "127.0.0.1").is_err());
+        assert!(check_request_origin(Some("evil.example:3847"), Some("http://evil.example:3847"), "127.0.0.1").is_err());
+        assert!(check_request_origin(Some("localhost:3847"), Some("https://evil.example"), "127.0.0.1").is_err());
+        assert!(check_request_origin(Some("localhost:3847"), Some("http://localhost:9999"), "127.0.0.1").is_err());
+        assert!(check_request_origin(Some("localhost:3847"), Some("null"), "127.0.0.1").is_err());
+        assert!(check_request_origin(None, None, "127.0.0.1").is_err());
+    }
+
+    #[test]
+    fn guard_lan_when_bound_to_wildcard() {
+        for h in ["192.168.1.20:3847", "10.0.0.5", "172.16.3.4:1", "172.31.255.1", "169.254.1.1", "phone.local:3847"] {
+            assert!(check_request_origin(Some(h), None, "0.0.0.0").is_ok(), "{h}");
+            assert!(check_request_origin(Some(h), None, "::").is_ok(), "{h}");
+            assert!(check_request_origin(Some(h), None, "127.0.0.1").is_err(), "{h}");
+        }
+        assert!(check_request_origin(Some("192.168.1.20:3847"), Some("http://192.168.1.20:3847"), "0.0.0.0").is_ok());
+        assert!(check_request_origin(Some("192.168.1.20:3847"), Some("http://evil.example"), "0.0.0.0").is_err());
+        for h in ["8.8.8.8:3847", "172.32.0.1", "evil.example", "192.169.1.1", ".local"] {
+            assert!(check_request_origin(Some(h), None, "0.0.0.0").is_err(), "{h}");
+        }
+    }
+
+    #[test]
+    fn csv_builder_quotes_and_bom() {
+        let csv = build_anki_csv(
+            &[("a, b".into(), "say \"hi\"".into()), ("Привет".into(), "line1\nline2".into())],
+            &[("1.2".into(), "Pin".into(), "gap".into())],
+        );
+        assert!(csv.starts_with("\u{feff}Front,Back,Tags\r\n"));
+        assert!(csv.contains("\"a, b\",\"say \"\"hi\"\"\",aristotle term\r\n"));
+        assert!(csv.contains("Привет,\"line1\nline2\",aristotle term\r\n"));
+        assert!(csv.contains("Unit 1.2: Pin,gap,aristotle gap\r\n"));
+    }
+
+    #[test]
+    fn onboarding_mappings() {
+        assert_eq!(recommend(10, "gentle"), ("sprint", "parchment"));
+        assert_eq!(recommend(29, "balanced"), ("sprint", "violet"));
+        assert_eq!(recommend(30, "strict"), ("focus", "midnight"));
+        assert_eq!(recommend(89, "x"), ("focus", "violet"));
+        assert_eq!(recommend(90, "strict"), ("deep", "midnight"));
+        assert_eq!(level_target("beginner"), 80);
+        assert_eq!(level_target("intermediate"), 85);
+        assert_eq!(level_target("advanced"), 90);
+    }
+}
