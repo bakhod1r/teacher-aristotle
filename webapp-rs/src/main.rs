@@ -7,7 +7,7 @@ use crate::ai::{
     generate_course_outline, generate_goal_roadmap, generate_unit_names,
     get_providers_status, is_valid_provider, parse_aristotle_update, refresh_gemini_models,
 };
-use crate::db::{AristotleDB, DraftError, MODULE_HAS_UNITS, ModuleSeed, OutlineError, today_iso};
+use crate::db::{AristotleDB, DraftError, EditError, MODULE_HAS_UNITS, ModuleSeed, OutlineError, today_iso};
 use axum::{
     Json, Router,
     extract::{Path as AxumPath, Query, Request, State},
@@ -324,6 +324,19 @@ async fn api_patch_course(
     {
         Ok(c) => Json(c).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_edit_course(
+    State(st): State<SharedState>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    match st.db.edit_course(&slug, &body) {
+        Ok(c) => Json(c).into_response(),
+        Err(EditError::NotFound) => err_resp(StatusCode::NOT_FOUND, "Course not found"),
+        Err(EditError::Invalid(m)) => err_resp(StatusCode::BAD_REQUEST, m),
+        Err(EditError::Db(m)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, m),
     }
 }
 
@@ -1117,6 +1130,7 @@ async fn main() {
             "/api/courses/{slug}",
             get(api_get_course).patch(api_patch_course).delete(api_delete_course),
         )
+        .route("/api/courses/{slug}/edit", axum::routing::put(api_edit_course))
         .route("/api/courses/{slug}/focus", post(api_set_focus))
         .route("/api/courses/{slug}/split", post(api_split_module))
         .route("/api/courses/{slug}/score", post(api_score))

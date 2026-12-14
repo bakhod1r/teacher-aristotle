@@ -293,6 +293,13 @@
           </div>
 
           <div class="studio-controls">
+            <button id="btn-course-edit" class="toggle-pill" type="button" aria-label="Edit course" title="Edit title, goal and outline">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 20h9"></path>
+                <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
+              </svg>
+              <span class="ce-btn-label">Edit</span>
+            </button>
             <button id="btn-diagnostic" class="toggle-pill hidden" type="button" title="Quick questions to find what you already know">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="8" y="2" width="8" height="4" rx="1"></rect>
@@ -619,6 +626,49 @@
         </div>
       </form>
 
+    </div>
+  </div>
+
+  <!-- MODAL: EDIT COURSE -->
+  <div id="modal-course-edit" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-course-edit-title">
+    <div class="modal modal-edit">
+      <div class="modal-header">
+        <h2 id="modal-course-edit-title">Edit course</h2>
+        <button id="btn-ce-close" class="icon-btn modal-close" type="button" aria-label="Close">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <form id="form-course-edit" class="ce-form" novalidate>
+        <div class="ce-body">
+          <div id="ce-alert" class="ce-alert hidden" role="alert"></div>
+          <div class="field">
+            <label for="ce-topic">Course title</label>
+            <input id="ce-topic" type="text" maxlength="120" required autocomplete="off" />
+            <span id="ce-topic-err" class="field-error hidden"></span>
+          </div>
+          <div class="field">
+            <label for="ce-goal">Specific goal</label>
+            <textarea id="ce-goal" rows="3" maxlength="300" aria-describedby="ce-goal-count"></textarea>
+            <span class="field-hint ce-count" id="ce-goal-count">0/300</span>
+            <span id="ce-goal-err" class="field-error hidden"></span>
+          </div>
+          <p id="ce-container-note" class="field-hint hidden">Sub-courses hold the outline. Open a sub-course to edit its modules and units.</p>
+          <section id="ce-outline-section" class="ce-outline-section" aria-labelledby="ce-outline-title">
+            <h3 id="ce-outline-title" class="ce-section-title">Outline</h3>
+            <p id="ce-outline-note" class="field-hint hidden">This course has no outline yet. Adding modules here builds the outline manually instead of the level check.</p>
+            <ol id="ce-outline" class="ce-modules"></ol>
+            <button id="ce-add-module" class="btn btn-secondary btn-sm ce-add" type="button" data-act="m-add">+ Add module</button>
+          </section>
+        </div>
+        <div class="modal-footer ce-footer">
+          <span id="ce-status" class="ce-status" role="status" aria-live="polite">No changes</span>
+          <button id="btn-ce-cancel" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="btn-ce-save" class="btn btn-primary" type="submit" disabled>Save changes</button>
+        </div>
+      </form>
     </div>
   </div>
 

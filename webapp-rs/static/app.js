@@ -1139,6 +1139,7 @@ const SB_ICONS = {
   add: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>`,
   check: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>`,
   settings: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"></line><line x1="4" y1="12" x2="20" y2="12"></line><line x1="4" y1="18" x2="20" y2="18"></line><circle cx="9" cy="6" r="2" fill="var(--color-card)"></circle><circle cx="15" cy="12" r="2" fill="var(--color-card)"></circle><circle cx="8" cy="18" r="2" fill="var(--color-card)"></circle></svg>`,
+  edit: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path></svg>`,
   trash: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>`,
 };
 
@@ -1232,6 +1233,7 @@ function openSbMenu(btn, focusFirst) {
       : (c.diag_progress ? "Continue placement check" : "Placement check");
     items.push({ action: "check", icon: SB_ICONS.check, label });
   }
+  items.push({ action: "edit", icon: SB_ICONS.edit, label: "Edit course" });
   items.push({ action: "settings", icon: SB_ICONS.settings, label: "Course settings" });
   const menu = document.createElement("div");
   menu.className = "sb-menu";
@@ -1275,6 +1277,11 @@ async function runSbMenuAction(action, slug) {
     if (state.currentCourse?.slug !== slug) await openCourse(slug);
     const cur = state.currentCourse;
     if (cur?.slug === slug) openDiagnostic(slug, cur.topic);
+    return;
+  }
+  if (action === "edit") {
+    if (state.currentCourse?.slug !== slug) await openCourse(slug);
+    if (state.currentCourse?.slug === slug) openCourseEditModal();
     return;
   }
   await openCourse(slug);
@@ -2289,8 +2296,415 @@ function renderSettingsParentSelect() {
 function closeModal(id) {
   const el = $(id);
   if (!el || el.dataset.busy === "1") return;
+  if (id === "modal-course-edit") {
+    requestCloseCourseEdit();
+    return;
+  }
   if (id === "modal-diagnostic" && !el.classList.contains("hidden")) dgPersistOnClose();
   el.classList.add("hidden");
+}
+
+// ---------- Edit course dialog ----------
+
+const CE_LIMITS = { name: 120, goal: 300, modules: 20, units: 12 };
+const CE_ICONS = {
+  up: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 15 12 9 18 15"></polyline></svg>`,
+  down: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>`,
+};
+
+let ce = null; // open dialog state: { slug, hasOutline, draft, origJson, origOutlineJson, touched, submitted, saving, opener }
+let ceKey = 0;
+
+function ceNormalize(topic, goal, modules) {
+  return {
+    topic: topic.trim(),
+    goal: goal.trim(),
+    modules: modules
+      ? modules.map((m) => ({ id: m.id ?? null, name: m.name.trim(), units: m.units.map((u) => ({ id: u.id ?? null, name: u.name.trim() })) }))
+      : null,
+  };
+}
+
+function ceCollect() {
+  return ceNormalize($("ce-topic").value, $("ce-goal").value, ce.hasOutline ? ce.draft.modules : null);
+}
+
+function ceOutlineChanged(data = ceCollect()) {
+  return ce.hasOutline && JSON.stringify(data.modules) !== ce.origOutlineJson;
+}
+
+function ceDirty() {
+  return Boolean(ce) && JSON.stringify(ceCollect()) !== ce.origJson;
+}
+
+function openCourseEditModal() {
+  const c = state.currentCourse;
+  if (!c) return;
+  const hasOutline = !c.is_container;
+  const mods = hasOutline
+    ? (c.modules || []).map((m) => ({
+        k: ++ceKey,
+        id: m.id ?? null,
+        name: m.name || "",
+        units: (m.units || []).map((u) => ({ k: ++ceKey, id: u.id ?? null, name: u.name || "", score: Number(u.score) || 0 })),
+      }))
+    : [];
+  ce = {
+    slug: c.slug,
+    hasOutline,
+    draft: { modules: mods },
+    touched: new Set(),
+    submitted: false,
+    saving: false,
+    opener: document.activeElement,
+  };
+  $("ce-topic").value = c.topic || "";
+  $("ce-goal").value = c.goal || "";
+  const orig = ceNormalize($("ce-topic").value, $("ce-goal").value, hasOutline ? mods : null);
+  ce.origJson = JSON.stringify(orig);
+  ce.origOutlineJson = JSON.stringify(orig.modules);
+  const alertEl = $("ce-alert");
+  alertEl.textContent = "";
+  alertEl.classList.add("hidden");
+  for (const id of ["ce-topic", "ce-goal"]) ceSetError($(id), $(`${id}-err`), "");
+  $("ce-container-note").classList.toggle("hidden", hasOutline);
+  $("ce-outline-section").classList.toggle("hidden", !hasOutline);
+  $("ce-outline-note").classList.toggle("hidden", !(hasOutline && c.needs_outline));
+  ceRenderOutline();
+  ceUpdate();
+  $("modal-course-edit").classList.remove("hidden");
+  $("ce-topic").focus();
+}
+
+function ceHide() {
+  const el = $("modal-course-edit");
+  const opener = ce?.opener;
+  delete el.dataset.busy;
+  el.classList.add("hidden");
+  ce = null;
+  if (opener && opener.isConnected && typeof opener.focus === "function") opener.focus();
+}
+
+function requestCloseCourseEdit() {
+  if (!ce || ce.saving) return;
+  if (ceDirty() && !confirm("Discard unsaved changes?")) return;
+  ceHide();
+}
+
+function ceUpdate() {
+  if (!ce) return;
+  const dirty = ceDirty();
+  const status = $("ce-status");
+  status.textContent = ce.saving ? "Saving…" : dirty ? "Unsaved changes" : "No changes";
+  status.classList.toggle("dirty", dirty && !ce.saving);
+  $("btn-ce-save").disabled = ce.saving || !dirty;
+  $("ce-goal-count").textContent = `${$("ce-goal").value.length}/${CE_LIMITS.goal}`;
+}
+
+function ceSetError(input, errEl, msg) {
+  if (!input || !errEl) return;
+  errEl.textContent = msg;
+  errEl.classList.toggle("hidden", !msg);
+  if (msg) {
+    input.setAttribute("aria-invalid", "true");
+    input.setAttribute("aria-describedby", errEl.id);
+  } else {
+    input.removeAttribute("aria-invalid");
+    if (input.id === "ce-goal") input.setAttribute("aria-describedby", "ce-goal-count");
+    else input.removeAttribute("aria-describedby");
+  }
+}
+
+function ceNameError(value, what) {
+  const v = value.trim();
+  if (!v) return `Enter a ${what} name.`;
+  if (v.length > CE_LIMITS.name) return `Use at most ${CE_LIMITS.name} characters.`;
+  return "";
+}
+
+// Validates one field and shows/clears its message. Returns true when valid.
+function ceCheckField(input) {
+  if (input.id === "ce-topic") {
+    const v = input.value.trim();
+    const msg = !v ? "Enter a course title." : v.length > CE_LIMITS.name ? `Use at most ${CE_LIMITS.name} characters.` : "";
+    ceSetError(input, $("ce-topic-err"), msg);
+    return !msg;
+  }
+  if (input.id === "ce-goal") {
+    const msg = input.value.trim().length > CE_LIMITS.goal ? `Use at most ${CE_LIMITS.goal} characters.` : "";
+    ceSetError(input, $("ce-goal-err"), msg);
+    return !msg;
+  }
+  const isUnit = input.dataset.kind === "unit";
+  const msg = ceNameError(input.value, isUnit ? "unit" : "module");
+  ceSetError(input, input.closest(".ce-row")?.querySelector(".ce-err"), msg);
+  return !msg;
+}
+
+// Checks every field; returns the first invalid input (or null).
+function ceValidateAll() {
+  const inputs = [$("ce-topic"), $("ce-goal"), ...(ce.hasOutline ? $("ce-outline").querySelectorAll(".ce-name") : [])];
+  let first = null;
+  for (const inp of inputs) {
+    if (!ceCheckField(inp) && !first) first = inp;
+  }
+  return first;
+}
+
+function ceFindUnit(uk) {
+  const mods = ce.draft.modules;
+  for (let mi = 0; mi < mods.length; mi++) {
+    const ui = mods[mi].units.findIndex((u) => u.k === uk);
+    if (ui >= 0) return { mi, ui };
+  }
+  return null;
+}
+
+function ceRenderOutline() {
+  const mods = ce.draft.modules;
+  const atModLimit = mods.length >= CE_LIMITS.modules;
+  const btnHtml = (act, label, icon, attrs, disabled) =>
+    `<button class="icon-btn" type="button" data-act="${act}" ${attrs} aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}"${disabled ? ` aria-disabled="true"` : ""}>${icon}</button>`;
+  $("ce-outline").innerHTML = mods
+    .map((m, mi) => {
+      const mName = m.name.trim() || `module ${mi + 1}`;
+      const ma = `data-mk="${m.k}"`;
+      const units = m.units
+        .map((u, ui) => {
+          const uName = u.name.trim() || `unit ${mi + 1}.${ui + 1}`;
+          const ua = `data-uk="${u.k}"`;
+          const first = mi === 0 && ui === 0;
+          const last = mi === mods.length - 1 && ui === m.units.length - 1;
+          return `<li class="ce-unit"><div class="ce-row">
+            <span class="ce-code" aria-hidden="true">${mi + 1}.${ui + 1}</span>
+            <input class="ce-name" type="text" maxlength="120" data-kind="unit" ${ua} value="${escapeHtml(u.name)}" aria-label="Unit ${mi + 1}.${ui + 1} name" />
+            ${u.score > 0 ? `<span class="ce-score" title="Current score">${u.score}%</span>` : ""}
+            <span class="ce-actions">
+              ${btnHtml("u-up", `Move unit ${uName} up`, CE_ICONS.up, ua, first)}
+              ${btnHtml("u-down", `Move unit ${uName} down`, CE_ICONS.down, ua, last)}
+              ${btnHtml("u-del", `Delete unit ${uName}`, SB_ICONS.trash, ua, false)}
+            </span>
+            <span class="field-error ce-err hidden" id="ce-err-${u.k}"></span>
+          </div></li>`;
+        })
+        .join("");
+      return `<li class="ce-mod"><div class="ce-row">
+          <span class="ce-num" aria-hidden="true">${mi + 1}</span>
+          <input class="ce-name" type="text" maxlength="120" data-kind="module" ${ma} value="${escapeHtml(m.name)}" aria-label="Module ${mi + 1} name" />
+          <span class="ce-actions">
+            ${btnHtml("m-up", `Move module ${mName} up`, CE_ICONS.up, ma, mi === 0)}
+            ${btnHtml("m-down", `Move module ${mName} down`, CE_ICONS.down, ma, mi === mods.length - 1)}
+            ${btnHtml("m-del", `Delete module ${mName}`, SB_ICONS.trash, ma, false)}
+          </span>
+          <span class="field-error ce-err hidden" id="ce-err-${m.k}"></span>
+        </div>
+        <ul class="ce-units">${units}</ul>
+        <button class="btn btn-secondary btn-sm ce-add" type="button" data-act="u-add" ${ma} aria-label="Add unit to ${escapeHtml(mName)}"${m.units.length >= CE_LIMITS.units ? ` aria-disabled="true"` : ""}>+ Add unit</button>
+      </li>`;
+    })
+    .join("");
+  const addMod = $("ce-add-module");
+  if (atModLimit) addMod.setAttribute("aria-disabled", "true");
+  else addMod.removeAttribute("aria-disabled");
+  $("ce-outline").querySelectorAll(".ce-name").forEach((inp) => {
+    const k = Number(inp.dataset.mk || inp.dataset.uk);
+    if (ce.touched.has(k) || ce.submitted) ceCheckField(inp);
+  });
+}
+
+function ceFocus(selector) {
+  const el = $("ce-outline").querySelector(selector) || (selector.includes("m-add") ? $("ce-add-module") : null);
+  el?.focus();
+}
+
+function ceOutlineAction(btn) {
+  if (btn.getAttribute("aria-disabled") === "true") return;
+  const act = btn.dataset.act;
+  const mods = ce.draft.modules;
+  const mk = Number(btn.dataset.mk);
+  const uk = Number(btn.dataset.uk);
+  const mi = mods.findIndex((m) => m.k === mk);
+  let focusSel = null;
+
+  if (act === "m-add") {
+    if (mods.length >= CE_LIMITS.modules) return;
+    const m = { k: ++ceKey, id: null, name: "", units: [] };
+    mods.push(m);
+    focusSel = `.ce-name[data-mk="${m.k}"]`;
+  } else if (act === "u-add") {
+    const m = mods[mi];
+    if (!m || m.units.length >= CE_LIMITS.units) return;
+    const u = { k: ++ceKey, id: null, name: "", score: 0 };
+    m.units.push(u);
+    focusSel = `.ce-name[data-uk="${u.k}"]`;
+  } else if (act === "m-up" || act === "m-down") {
+    const to = act === "m-up" ? mi - 1 : mi + 1;
+    if (mi < 0 || to < 0 || to >= mods.length) return;
+    [mods[mi], mods[to]] = [mods[to], mods[mi]];
+    focusSel = `[data-act="${act}"][data-mk="${mk}"]`;
+  } else if (act === "m-del") {
+    if (mi < 0) return;
+    mods.splice(mi, 1);
+    focusSel = mods.length
+      ? `.ce-name[data-mk="${mods[Math.min(mi, mods.length - 1)].k}"]`
+      : `[data-act="m-add"]`;
+  } else {
+    const pos = ceFindUnit(uk);
+    if (!pos) return;
+    const m = mods[pos.mi];
+    if (act === "u-del") {
+      m.units.splice(pos.ui, 1);
+      focusSel = m.units.length
+        ? `.ce-name[data-uk="${m.units[Math.min(pos.ui, m.units.length - 1)].k}"]`
+        : `[data-act="u-add"][data-mk="${m.k}"]`;
+    } else {
+      const [u] = m.units.splice(pos.ui, 1);
+      if (act === "u-up") {
+        if (pos.ui > 0) m.units.splice(pos.ui - 1, 0, u);
+        else {
+          const prev = mods[pos.mi - 1];
+          if (!prev || prev.units.length >= CE_LIMITS.units) {
+            m.units.splice(pos.ui, 0, u);
+            if (prev) showToast(`Module ${pos.mi} already has ${CE_LIMITS.units} units`, true);
+            return;
+          }
+          prev.units.push(u);
+        }
+      } else if (pos.ui < m.units.length) {
+        m.units.splice(pos.ui + 1, 0, u);
+      } else {
+        const next = mods[pos.mi + 1];
+        if (!next || next.units.length >= CE_LIMITS.units) {
+          m.units.splice(pos.ui, 0, u);
+          if (next) showToast(`Module ${pos.mi + 2} already has ${CE_LIMITS.units} units`, true);
+          return;
+        }
+        next.units.unshift(u);
+      }
+      focusSel = `[data-act="${act}"][data-uk="${uk}"]`;
+    }
+  }
+  ceRenderOutline();
+  ceUpdate();
+  ceFocus(focusSel);
+}
+
+async function ceSave() {
+  if (!ce || ce.saving) return;
+  ce.submitted = true;
+  const bad = ceValidateAll();
+  if (bad) {
+    bad.focus();
+    return;
+  }
+  if (!ceDirty()) return;
+  const data = ceCollect();
+  const body = { topic: data.topic, goal: data.goal };
+  if (ceOutlineChanged(data)) {
+    const keep = new Set(data.modules.flatMap((m) => m.units.map((u) => u.id)).filter((id) => id != null));
+    const c = state.currentCourse;
+    const lost = c && c.slug === ce.slug
+      ? (c.modules || []).flatMap((m) => m.units || []).filter((u) => (Number(u.score) || 0) > 0 && !keep.has(u.id)).length
+      : 0;
+    if (lost > 0 && !confirm(`Delete ${lost} unit${lost === 1 ? "" : "s"} with progress? Their scores and gaps are removed.`)) return;
+    body.modules = data.modules;
+  }
+
+  const slug = ce.slug;
+  const dlg = ce;
+  const form = $("form-course-edit");
+  const controls = [...form.querySelectorAll("input, textarea, button"), $("btn-ce-close")];
+  const setBusy = (busy) => {
+    dlg.saving = busy;
+    $("modal-course-edit").dataset.busy = busy ? "1" : "0";
+    form.setAttribute("aria-busy", busy ? "true" : "false");
+    controls.forEach((el) => { el.disabled = busy; });
+  };
+  $("ce-alert").classList.add("hidden");
+  setBusy(true);
+  ceUpdate();
+  let res;
+  try {
+    res = await api(`/api/courses/${encodeURIComponent(slug)}/edit`, { method: "PUT", body: JSON.stringify(body) });
+  } catch (err) {
+    setBusy(false);
+    ceUpdate();
+    const alertEl = $("ce-alert");
+    alertEl.textContent = err.message;
+    alertEl.classList.remove("hidden");
+    alertEl.scrollIntoView({ block: "nearest" });
+    $("btn-ce-save").focus();
+    return;
+  }
+  setBusy(false);
+  ceHide();
+  // Only write into state when the user is still on the course that was edited.
+  if (state.currentCourse?.slug === slug) {
+    try {
+      const fresh = await api(`/api/courses/${encodeURIComponent(slug)}`);
+      if (state.currentCourse?.slug === slug) state.currentCourse = fresh;
+    } catch {
+      if (state.currentCourse?.slug === slug) state.currentCourse = { ...state.currentCourse, ...res };
+    }
+    if (state.currentCourse?.slug === slug) renderCourseStudio();
+  }
+  showToast("Course saved");
+  loadDashboard().catch(() => {});
+}
+
+function bindCourseEdit() {
+  const modal = $("modal-course-edit");
+  $("btn-course-edit").addEventListener("click", openCourseEditModal);
+  $("btn-ce-close").addEventListener("click", requestCloseCourseEdit);
+  $("btn-ce-cancel").addEventListener("click", requestCloseCourseEdit);
+  $("form-course-edit").addEventListener("submit", (e) => {
+    e.preventDefault();
+    ceSave();
+  });
+  $("form-course-edit").addEventListener("input", (e) => {
+    if (!ce) return;
+    const t = e.target;
+    if (t.classList.contains("ce-name")) {
+      const k = Number(t.dataset.mk || t.dataset.uk);
+      const item = t.dataset.kind === "unit" ? ce.draft.modules.flatMap((m) => m.units).find((u) => u.k === k) : ce.draft.modules.find((m) => m.k === k);
+      if (item) item.name = t.value;
+      if (t.getAttribute("aria-invalid") === "true") ceCheckField(t);
+    } else if (t.id === "ce-topic" || t.id === "ce-goal") {
+      if (t.getAttribute("aria-invalid") === "true") ceCheckField(t);
+    }
+    ceUpdate();
+  });
+  $("form-course-edit").addEventListener("focusout", (e) => {
+    if (!ce) return;
+    const t = e.target;
+    if (t.classList?.contains("ce-name")) ce.touched.add(Number(t.dataset.mk || t.dataset.uk));
+    if (t.id === "ce-topic" || t.id === "ce-goal" || t.classList?.contains("ce-name")) ceCheckField(t);
+  });
+  $("form-course-edit").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-act]");
+    if (btn && ce && !ce.saving) {
+      e.preventDefault();
+      ceOutlineAction(btn);
+    }
+  });
+  modal.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      ceSave();
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && ce && !modal.classList.contains("hidden")) {
+      e.preventDefault();
+      requestCloseCourseEdit();
+    }
+  });
+  window.addEventListener("beforeunload", (e) => {
+    if (ce && ceDirty()) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
 }
 
 // ---------- Adaptive Setup (onboarding) ----------
@@ -3300,6 +3714,8 @@ function bindEvents() {
       showToast("Could not show a system notification", true);
     }
   });
+
+  bindCourseEdit();
 
   // Close Modals
   document.querySelectorAll("[data-close]").forEach((btn) => {

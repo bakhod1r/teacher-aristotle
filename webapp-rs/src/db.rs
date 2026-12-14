@@ -329,6 +329,14 @@ pub enum OutlineError {
     Db(String),
 }
 
+/// Why `edit_course` wrote nothing.
+#[derive(Debug, PartialEq)]
+pub enum EditError {
+    NotFound,
+    Invalid(String),
+    Db(String),
+}
+
 /// Unit code to focus after an outline insert: the first unit of the first module whose stored
 /// `diag` is below 60 (missing counts as 0), else the very first unit.
 pub fn pick_focus_unit(modules: &[ModuleSeed]) -> Option<String> {
@@ -1169,7 +1177,9 @@ impl AristotleDB {
         let mut mastered_units = 0i64;
         if let Ok(mut stmt) = conn.prepare(
             r#"SELECT id, module_id, unit_code, name, score, interval_days, due_date, wrong_count, apply_ok, offfocus_ok, edge_ok, teach_ok
-               FROM units WHERE course_id = ?1 ORDER BY id ASC"#,
+               FROM units WHERE course_id = ?1
+               ORDER BY CAST(substr(unit_code, 1, instr(unit_code, '.') - 1) AS INTEGER),
+                        CAST(substr(unit_code, instr(unit_code, '.') + 1) AS INTEGER), id"#,
         )
             && let Ok(rows) = stmt.query_map(params![cid], |r| {
                 let mid: i64 = r.get(1)?;
@@ -1443,6 +1453,228 @@ impl AristotleDB {
             let _ = conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![now_iso(), cid]);
         }
         self.get_course_detail(slug).ok_or_else(|| "Course not found".into())
+    }
+
+    /// Atomic course edit: topic, goal and/or the complete outline (see `PUT /api/courses/{slug}/edit`).
+    /// Validation errors are `Err(Invalid)`; nothing is written unless everything succeeds.
+    pub fn edit_course(&self, slug: &str, body: &Value) -> Result<Value, EditError> {
+        let db_err = |e: rusqlite::Error| EditError::Db(e.to_string());
+        let bad = |m: &str| EditError::Invalid(m.to_string());
+
+        // ---- parse + validate (no DB access) ----
+        let topic = match body.get("topic") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let t = v.as_str().ok_or_else(|| bad("topic must be a string"))?.trim().to_string();
+                if t.is_empty() || t.chars().count() > 120 {
+                    return Err(bad("Topic must be 1 to 120 characters"));
+                }
+                Some(t)
+            }
+        };
+        let goal = match body.get("goal") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let g = v.as_str().ok_or_else(|| bad("goal must be a string"))?.trim().to_string();
+                if g.chars().count() > 300 {
+                    return Err(bad("Goal must be at most 300 characters"));
+                }
+                Some(g)
+            }
+        };
+        type EditUnit = (Option<i64>, String);
+        type EditModule = (Option<i64>, String, Vec<EditUnit>);
+        let mut outline: Option<Vec<EditModule>> = None;
+        if let Some(mv) = body.get("modules").filter(|v| !v.is_null()) {
+            let arr = mv.as_array().ok_or_else(|| bad("modules must be an array"))?;
+            if arr.len() > 20 {
+                return Err(bad("At most 20 modules"));
+            }
+            let parse_id = |v: &Value, what: &str| -> Result<Option<i64>, EditError> {
+                match v.get("id") {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(i) => i.as_i64().map(Some).ok_or_else(|| EditError::Invalid(format!("Invalid {what} id"))),
+                }
+            };
+            let parse_name = |v: &Value, what: &str| -> Result<String, EditError> {
+                let n = v.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                if n.is_empty() {
+                    return Err(EditError::Invalid(format!("Every {what} needs a name")));
+                }
+                if n.chars().count() > 120 {
+                    return Err(EditError::Invalid(format!("A {what} name is longer than 120 characters")));
+                }
+                Ok(n)
+            };
+            let (mut seen_m, mut seen_u) = (HashSet::new(), HashSet::new());
+            let mut out = Vec::new();
+            for m in arr {
+                let mid = parse_id(m, "module")?;
+                if let Some(i) = mid
+                    && !seen_m.insert(i)
+                {
+                    return Err(EditError::Invalid(format!("Duplicate module id {i}")));
+                }
+                let name = parse_name(m, "module")?;
+                let uarr: &[Value] = match m.get("units") {
+                    None | Some(Value::Null) => &[],
+                    Some(u) => u.as_array().ok_or_else(|| bad("units must be an array"))?,
+                };
+                if uarr.len() > 12 {
+                    return Err(bad("At most 12 units per module"));
+                }
+                let mut units = Vec::new();
+                for u in uarr {
+                    let uid = parse_id(u, "unit")?;
+                    if let Some(i) = uid
+                        && !seen_u.insert(i)
+                    {
+                        return Err(EditError::Invalid(format!("Duplicate unit id {i}")));
+                    }
+                    units.push((uid, parse_name(u, "unit")?));
+                }
+                out.push((mid, name, units));
+            }
+            outline = Some(out);
+        }
+
+        // ---- write ----
+        {
+            let guard = self.conn.lock().map_err(|_| EditError::Db("DB lock poisoned".into()))?;
+            let tx = guard.unchecked_transaction().map_err(db_err)?;
+            let conn: &Connection = &tx;
+            let (cid, target, focus): (i64, i64, Option<String>) = conn
+                .query_row("SELECT id, target, focus_unit FROM courses WHERE slug = ?1", params![slug], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()
+                .map_err(db_err)?
+                .ok_or(EditError::NotFound)?;
+            let ts = now_iso();
+            if let Some(t) = &topic {
+                conn.execute("UPDATE courses SET topic = ?1 WHERE id = ?2", params![t, cid]).map_err(db_err)?;
+            }
+            if let Some(g) = &goal {
+                conn.execute("UPDATE courses SET goal = ?1 WHERE id = ?2", params![g, cid]).map_err(db_err)?;
+            }
+            if let Some(mods) = &outline {
+                let col = |sql: &str| -> Result<HashMap<i64, String>, rusqlite::Error> {
+                    let mut st = conn.prepare(sql)?;
+                    let rows = st.query_map(params![cid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                    rows.collect()
+                };
+                let old_mods = col("SELECT id, name FROM modules WHERE course_id = ?1").map_err(db_err)?;
+                let old_units = col("SELECT id, unit_code FROM units WHERE course_id = ?1").map_err(db_err)?;
+                for (mid, _, units) in mods {
+                    if let Some(i) = mid
+                        && !old_mods.contains_key(i)
+                    {
+                        return Err(EditError::Invalid(format!("Module {i} does not belong to this course")));
+                    }
+                    for (uid, _) in units {
+                        if let Some(i) = uid
+                            && !old_units.contains_key(i)
+                        {
+                            return Err(EditError::Invalid(format!("Unit {i} does not belong to this course")));
+                        }
+                    }
+                }
+                let kept_units: HashSet<i64> = mods.iter().flat_map(|m| m.2.iter().filter_map(|u| u.0)).collect();
+
+                // Pass A: park every existing row on temporary unique values.
+                conn.execute("UPDATE units SET unit_code = '~' || id WHERE course_id = ?1", params![cid]).map_err(db_err)?;
+                conn.execute("UPDATE modules SET no = -id WHERE course_id = ?1", params![cid]).map_err(db_err)?;
+                // Gaps of deleted units go away.
+                for (uid, code) in &old_units {
+                    if !kept_units.contains(uid) {
+                        conn.execute("DELETE FROM gaps WHERE course_id = ?1 AND unit_code = ?2", params![cid, code])
+                            .map_err(db_err)?;
+                    }
+                }
+                // Pass B: final module/unit rows.
+                let mut remap: Vec<(String, String)> = Vec::new();
+                let mut order: Vec<(String, i64)> = Vec::new(); // (new code, unit id) in outline order
+                for (mi, (mid, name, units)) in mods.iter().enumerate() {
+                    let no = (mi + 1) as i64;
+                    let module_id = if let Some(i) = mid {
+                        conn.execute("UPDATE modules SET no = ?1, name = ?2 WHERE id = ?3", params![no, name, i]).map_err(db_err)?;
+                        *i
+                    } else {
+                        conn.execute(
+                            "INSERT INTO modules(course_id, no, name, diag_score) VALUES (?1, ?2, ?3, NULL)",
+                            params![cid, no, name],
+                        )
+                        .map_err(db_err)?;
+                        conn.last_insert_rowid()
+                    };
+                    for (ui, (uid, uname)) in units.iter().enumerate() {
+                        let code = format!("{no}.{}", ui + 1);
+                        let unit_id = if let Some(i) = uid {
+                            conn.execute(
+                                "UPDATE units SET module_id = ?1, unit_code = ?2, name = ?3 WHERE id = ?4",
+                                params![module_id, code, uname, i],
+                            )
+                            .map_err(db_err)?;
+                            remap.push((old_units[i].clone(), code.clone()));
+                            *i
+                        } else {
+                            conn.execute(
+                                "INSERT INTO units(course_id, module_id, unit_code, name, score) VALUES (?1, ?2, ?3, ?4, 0)",
+                                params![cid, module_id, code, uname],
+                            )
+                            .map_err(db_err)?;
+                            conn.last_insert_rowid()
+                        };
+                        order.push((code, unit_id));
+                    }
+                }
+                // Delete what is not listed (units first, then modules).
+                for uid in old_units.keys().filter(|i| !kept_units.contains(i)) {
+                    conn.execute("DELETE FROM units WHERE id = ?1", params![uid]).map_err(db_err)?;
+                }
+                let kept_mods: HashSet<i64> = mods.iter().filter_map(|m| m.0).collect();
+                for mid in old_mods.keys().filter(|i| !kept_mods.contains(i)) {
+                    conn.execute("DELETE FROM modules WHERE id = ?1", params![mid]).map_err(db_err)?;
+                }
+                // Gaps: old code -> new code in two passes so swaps cannot collide.
+                for (old, new) in &remap {
+                    conn.execute(
+                        "UPDATE gaps SET unit_code = '~' || ?1 WHERE course_id = ?2 AND unit_code = ?3",
+                        params![new, cid, old],
+                    )
+                    .map_err(db_err)?;
+                }
+                conn.execute(
+                    "UPDATE gaps SET unit_code = substr(unit_code, 2) WHERE course_id = ?1 AND unit_code LIKE '~%'",
+                    params![cid],
+                )
+                .map_err(db_err)?;
+                // Focus.
+                let survived = focus.as_ref().and_then(|f| remap.iter().find(|(o, _)| o == f).map(|(_, n)| n.clone()));
+                let new_focus = if survived.is_some() {
+                    survived
+                } else {
+                    let mut pick = None;
+                    for (code, id) in &order {
+                        let sc: i64 = conn
+                            .query_row("SELECT score FROM units WHERE id = ?1", params![id], |r| r.get(0))
+                            .map_err(db_err)?;
+                        if sc < target {
+                            pick = Some(code.clone());
+                            break;
+                        }
+                    }
+                    pick.or_else(|| order.first().map(|o| o.0.clone()))
+                };
+                conn.execute("UPDATE courses SET focus_unit = ?1 WHERE id = ?2", params![new_focus, cid]).map_err(db_err)?;
+                if old_mods.is_empty() != mods.is_empty() {
+                    conn.execute("DELETE FROM diagnostic_drafts WHERE course_id = ?1", params![cid]).map_err(db_err)?;
+                }
+            }
+            conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![ts, cid]).map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+        }
+        self.get_course_detail(slug).ok_or(EditError::NotFound)
     }
 
     pub fn update_course_settings(
@@ -2937,5 +3169,175 @@ mod tests {
         let slug2 = adv_course(&db, &[("A", &[10]), ("B", &[])]);
         let c = db.split_module(&slug2, 2, &names, true).unwrap();
         assert_eq!(c["focus_unit"], "2.1");
+    }
+
+    fn gap(db: &AristotleDB, slug: &str, code: &str) {
+        db.conn.lock().unwrap().execute(
+            "INSERT INTO gaps(course_id, unit_code, text, opened_at) VALUES ((SELECT id FROM courses WHERE slug = ?1), ?2, 'g', 'now')",
+            params![slug, code],
+        ).unwrap();
+    }
+    fn gap_codes(db: &AristotleDB, slug: &str) -> Vec<String> {
+        let d = db.get_course_detail(slug).unwrap();
+        let mut v: Vec<String> = d["gaps"].as_array().unwrap().iter().map(|g| g["unit_code"].as_str().unwrap().to_string()).collect();
+        v.sort();
+        v
+    }
+    /// course "A:[u0,u1] B:[u0]" with scores 90, 20, 30 and ids.
+    fn edit_course_fixture(db: &AristotleDB) -> (String, Value) {
+        let slug = adv_course(db, &[("A", &[90, 20]), ("B", &[30])]);
+        let d = db.get_course_detail(&slug).unwrap();
+        (slug, d)
+    }
+    fn ids(d: &Value) -> (i64, i64, i64, i64, i64) {
+        let m = &d["modules"];
+        (
+            m[0]["id"].as_i64().unwrap(),
+            m[1]["id"].as_i64().unwrap(),
+            m[0]["units"][0]["id"].as_i64().unwrap(),
+            m[0]["units"][1]["id"].as_i64().unwrap(),
+            m[1]["units"][0]["id"].as_i64().unwrap(),
+        )
+    }
+
+    #[test]
+    fn edit_topic_goal_only_and_limits() {
+        let db = temp_db();
+        let (slug, d) = edit_course_fixture(&db);
+        assert!(d["modules"][0]["id"].is_i64() && d["modules"][0]["units"][0]["id"].is_i64());
+        let c = db.edit_course(&slug, &json!({"topic": "  New  ", "goal": " g "})).unwrap();
+        assert_eq!((c["topic"].as_str(), c["goal"].as_str(), c["slug"].as_str()), (Some("New"), Some("g"), Some(slug.as_str())));
+        assert_eq!(c["modules"].as_array().unwrap().len(), 2);
+        assert_eq!(c["focus_unit"], d["focus_unit"]);
+        let inv = |b: Value| matches!(db.edit_course(&slug, &b), Err(EditError::Invalid(_)));
+        assert!(inv(json!({"topic": "  "})));
+        assert!(inv(json!({"topic": "x".repeat(121)})));
+        assert!(inv(json!({"goal": "x".repeat(301)})));
+        assert!(inv(json!({"modules": [{"name": " "}]})));
+        assert!(inv(json!({"modules": [{"name": "x".repeat(121)}]})));
+        assert!(inv(json!({"modules": [{"name": "m", "units": [{"name": ""}]}]})));
+        let many: Vec<Value> = (0..21).map(|i| json!({"name": format!("m{i}")})).collect();
+        assert!(inv(json!({"modules": many})));
+        let un: Vec<Value> = (0..13).map(|i| json!({"name": format!("u{i}")})).collect();
+        assert!(inv(json!({"modules": [{"name": "m", "units": un}]})));
+        let ok: Vec<Value> = (0..12).map(|i| json!({"name": format!("u{i}")})).collect();
+        db.edit_course(&slug, &json!({"modules": [{"name": "m", "units": ok}, {"name": "empty"}]})).unwrap();
+        assert_eq!(db.edit_course("nope", &json!({})), Err(EditError::NotFound));
+        assert_eq!(db.get_course_detail(&slug).unwrap()["topic"], "New");
+    }
+
+    #[test]
+    fn edit_reorder_remaps_gaps_and_focus() {
+        let db = temp_db();
+        let (slug, d) = edit_course_fixture(&db);
+        let (ma, mb, a0, a1, b0) = ids(&d);
+        db.set_focus(&slug, "1.2").unwrap();
+        gap(&db, &slug, "1.2");
+        gap(&db, &slug, "2.1");
+        let c = db.edit_course(&slug, &json!({"modules": [
+            {"id": mb, "name": "B2", "units": [{"id": b0, "name": "b"}]},
+            {"id": ma, "name": "A", "units": [{"id": a1, "name": "a1"}, {"id": a0, "name": "a0"}]},
+        ]})).unwrap();
+        assert_eq!(c["modules"][0]["name"], "B2");
+        assert_eq!(c["modules"][1]["units"][0]["unit_code"], "2.1");
+        assert_eq!(c["modules"][1]["units"][0]["id"], a1);
+        assert_eq!(c["modules"][1]["units"][0]["score"], 20);
+        assert_eq!(c["modules"][1]["units"][1]["score"], 90);
+        assert_eq!(c["focus_unit"], "2.1");
+        assert_eq!(gap_codes(&db, &slug), vec!["1.1".to_string(), "2.1".to_string()]);
+        let g = c["gaps"].as_array().unwrap();
+        assert!(g.iter().all(|x| x["unit_code"] == "1.1" || x["unit_code"] == "2.1"));
+    }
+
+    #[test]
+    fn edit_swap_units_collision_and_move_keeps_score() {
+        let db = temp_db();
+        let (slug, d) = edit_course_fixture(&db);
+        let (ma, mb, a0, a1, b0) = ids(&d);
+        gap(&db, &slug, "1.1");
+        // swap a0/a1
+        let c = db.edit_course(&slug, &json!({"modules": [
+            {"id": ma, "name": "A", "units": [{"id": a1, "name": "a1"}, {"id": a0, "name": "a0"}]},
+            {"id": mb, "name": "B", "units": [{"id": b0, "name": "b"}]},
+        ]})).unwrap();
+        assert_eq!(c["modules"][0]["units"][0]["id"], a1);
+        assert_eq!(gap_codes(&db, &slug), vec!["1.2".to_string()]);
+        // move a0 (score 90, now 1.2) into module B at the front
+        db.conn.lock().unwrap().execute("UPDATE units SET due_date = '2030-01-01', apply_ok = 1 WHERE id = ?1", params![a0]).unwrap();
+        let c = db.edit_course(&slug, &json!({"modules": [
+            {"id": ma, "name": "A", "units": [{"id": a1, "name": "a1"}]},
+            {"id": mb, "name": "B", "units": [{"id": a0, "name": "a0"}, {"id": b0, "name": "b"}]},
+        ]})).unwrap();
+        let u = &c["modules"][1]["units"][0];
+        assert_eq!((u["id"].as_i64(), u["unit_code"].as_str(), u["score"].as_i64()), (Some(a0), Some("2.1"), Some(90)));
+        assert_eq!(u["due_date"], "2030-01-01");
+        assert_eq!(u["apply_ok"], true);
+        assert_eq!(gap_codes(&db, &slug), vec!["2.1".to_string()]);
+    }
+
+    #[test]
+    fn edit_delete_unit_with_gaps_repicks_focus_and_adds_new() {
+        let db = temp_db();
+        let (slug, d) = edit_course_fixture(&db);
+        let (ma, _mb, a0, _a1, b0) = ids(&d);
+        db.set_focus(&slug, "1.2").unwrap();
+        gap(&db, &slug, "1.2");
+        gap(&db, &slug, "2.1");
+        // drop a1 (focus, gap) and module B except b0 moved; add new module/units
+        let c = db.edit_course(&slug, &json!({"modules": [
+            {"id": ma, "name": "A", "units": [{"id": a0, "name": "a0"}, {"name": "new"}]},
+            {"id": null, "name": "Fresh", "units": [{"name": "f1"}, {"id": b0, "name": "b"}]},
+        ]})).unwrap();
+        assert_eq!(c["modules"].as_array().unwrap().len(), 2);
+        // a0 score 90 >= 80, new unit score 0 -> focus 1.2
+        assert_eq!(c["modules"][0]["units"][1]["score"], 0);
+        assert_eq!(c["modules"][0]["units"][1]["unit_code"], "1.2");
+        assert_eq!(c["focus_unit"], "1.2");
+        assert_eq!(gap_codes(&db, &slug), vec!["2.2".to_string()]);
+        assert_eq!(c["modules"][1]["no"], 2);
+        // all units deleted -> focus NULL, module with zero units ok
+        let c = db.edit_course(&slug, &json!({"modules": [{"id": ma, "name": "A"}]})).unwrap();
+        assert!(c["focus_unit"].is_null());
+        assert!(c["gaps"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn edit_rejects_foreign_and_duplicate_ids_atomically() {
+        let db = temp_db();
+        let (slug, d) = edit_course_fixture(&db);
+        let (ma, _mb, a0, _a1, _b0) = ids(&d);
+        let other = adv_course(&db, &[("X", &[10])]);
+        let od = db.get_course_detail(&other).unwrap();
+        let (xm, xu) = (od["modules"][0]["id"].as_i64().unwrap(), od["modules"][0]["units"][0]["id"].as_i64().unwrap());
+        let before = db.get_course_detail(&slug).unwrap();
+        for b in [
+            json!({"topic": "Changed", "modules": [{"id": xm, "name": "m"}]}),
+            json!({"topic": "Changed", "modules": [{"id": ma, "name": "m", "units": [{"id": xu, "name": "u"}]}]}),
+            json!({"topic": "Changed", "modules": [{"id": ma, "name": "m"}, {"id": ma, "name": "m"}]}),
+            json!({"topic": "Changed", "modules": [{"id": ma, "name": "m", "units": [{"id": a0, "name": "u"}, {"id": a0, "name": "u"}]}]}),
+            json!({"topic": "Changed", "modules": [{"id": 99999, "name": "m"}]}),
+        ] {
+            assert!(matches!(db.edit_course(&slug, &b), Err(EditError::Invalid(_))), "{b}");
+        }
+        assert_eq!(db.get_course_detail(&slug).unwrap(), before);
+        assert_eq!(db.get_course_detail(&other).unwrap(), od);
+    }
+
+    #[test]
+    fn edit_outline_into_empty_course_and_draft() {
+        let db = temp_db();
+        let c = db.create_course("Empty", "", 80, "balanced", 45, None, &[]).unwrap();
+        let slug = c["slug"].as_str().unwrap().to_string();
+        db.conn.lock().unwrap().execute(
+            "INSERT INTO diagnostic_drafts(course_id, mode, questions, answers, idx, updated_at) VALUES (?1, 'm', '[]', '[]', 0, 'now')",
+            params![c["id"].as_i64().unwrap()],
+        ).unwrap();
+        let draft = |db: &AristotleDB| -> i64 { db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM diagnostic_drafts", [], |r| r.get(0)).unwrap() };
+        db.edit_course(&slug, &json!({"topic": "Empty2"})).unwrap();
+        assert_eq!(draft(&db), 1);
+        let c = db.edit_course(&slug, &json!({"modules": [{"name": "M1", "units": [{"name": "u1"}, {"name": "u2"}]}]})).unwrap();
+        assert_eq!(c["modules"][0]["units"][1]["unit_code"], "1.2");
+        assert_eq!(c["focus_unit"], "1.1");
+        assert_eq!(draft(&db), 0);
     }
 }
