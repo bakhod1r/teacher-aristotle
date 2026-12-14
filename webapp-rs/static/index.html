@@ -8,6 +8,17 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+  <script>
+    /* Apply saved theme + reading prefs before first paint. Defensive and minimal; app.js re-validates on boot. */
+    try {
+      var r = document.documentElement, g = function (k) { return localStorage.getItem(k) || ""; };
+      var t = g("aristotle_theme"); if (/^[a-z]{3,12}$/.test(t) && t !== "violet") r.setAttribute("data-theme", t);
+      var f = g("aristotle_read_font"); if (/^[a-z-]{1,16}$/.test(f)) r.setAttribute("data-rfont", f);
+      var s = +g("aristotle_read_size"); if (s >= 1 && s <= 7) r.setAttribute("data-rsize", String(Math.round(s)));
+      var m = +g("aristotle_read_margin"); if (m >= 1 && m <= 5) r.setAttribute("data-rmargin", String(Math.round(m)));
+      if (g("aristotle_read_bold") === "1") r.setAttribute("data-rbold", "1");
+    } catch (e) {}
+  </script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -314,6 +325,23 @@
               </svg>
               <span>Placement check</span>
             </button>
+            <span class="pomo-pill-wrap">
+              <button id="btn-studio-pomo" class="toggle-pill pomo-pill" type="button" aria-pressed="false" aria-label="Start 25 minute focus timer">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="13" r="8"></circle>
+                  <path d="M12 9v4l2 2"></path>
+                  <path d="M9 2h6"></path>
+                </svg>
+                <span id="studio-pomo-time" class="pomo-pill-time">25:00</span>
+                <span id="studio-pomo-bar" class="pomo-pill-bar" aria-hidden="true"></span>
+              </button>
+              <button id="btn-studio-pomo-reset" class="toggle-pill pomo-pill-reset hidden" type="button" aria-label="Reset focus timer" title="Reset focus timer">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+                  <path d="M3 3v5h5"></path>
+                </svg>
+              </button>
+            </span>
             <button id="btn-focus-toggle" class="toggle-pill" type="button" aria-pressed="false" title="Toggle Distraction-Free Focus Mode">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M8 3H5a2 2 0 0 0-2 2v3"></path>
@@ -364,24 +392,13 @@
           <aside class="inspector-panel">
             <div class="tabs" role="tablist">
               <button class="tab active" type="button" role="tab" data-tab="map" aria-selected="true">Skill Map</button>
-              <button class="tab" type="button" role="tab" data-tab="gaps" aria-selected="false">Gaps &amp; Timer</button>
+              <button class="tab" type="button" role="tab" data-tab="gaps" aria-selected="false">Gaps</button>
               <button class="tab" type="button" role="tab" data-tab="terms" aria-selected="false">Terms</button>
-              <button class="tab" type="button" role="tab" data-tab="score" aria-selected="false">Score</button>
             </div>
 
             <div id="tab-map" class="tab-content active"></div>
 
             <div id="tab-gaps" class="tab-content">
-              <div class="timer-card">
-                <div class="timer-header">
-                  <span>Session Focus Timer</span>
-                  <span id="timer-display" class="timer-clock">45:00</span>
-                </div>
-                <div class="timer-actions">
-                  <button id="btn-timer-toggle" class="btn btn-primary btn-sm" type="button">Start</button>
-                  <button id="btn-timer-reset" class="btn btn-ghost btn-sm" type="button">Reset</button>
-                </div>
-              </div>
               <div id="gaps-list"></div>
             </div>
 
@@ -403,20 +420,6 @@
                 <p class="field-hint" id="export-anki-hint">Terms and open gaps. Anki: File &rarr; Import, comma-separated.</p>
               </div>
               <div id="terms-list" class="terms-list"></div>
-            </div>
-
-            <div id="tab-score" class="tab-content">
-              <p class="helper-text">Manually score the current focus unit (<strong id="score-focus-label">none</strong>) — all Teacher Aristotle caps &amp; spaced review rules apply automatically.</p>
-              <div class="score-grid">
-                <button class="score-btn score-good" type="button" data-result="correct" data-kind="check">+10 Correct (Check)</button>
-                <button class="score-btn score-good" type="button" data-result="correct" data-kind="apply">+10 Correct (Apply)</button>
-                <button class="score-btn score-great" type="button" data-result="fast" data-kind="apply">+20 Fast Path</button>
-                <button class="score-btn score-good" type="button" data-result="correct" data-kind="review">+10 Review Passed</button>
-                <button class="score-btn score-good" type="button" data-result="correct" data-kind="teachback">+10 Teach-back</button>
-                <button class="score-btn score-warn" type="button" data-result="hint" data-kind="check">+5 After Hint</button>
-                <button class="score-btn score-bad" type="button" data-result="wrong" data-kind="check">-10 Wrong (Open Gap)</button>
-                <button class="score-btn score-bad" type="button" data-result="tell" data-kind="check">-5 Just Tell Me</button>
-              </div>
             </div>
           </aside>
         </div>
@@ -750,13 +753,6 @@
           </svg>
           <span>AI &amp; Models</span>
         </button>
-        <button class="settings-cat-btn" type="button" role="tab" data-settings-cat="reading" aria-selected="false">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"></path>
-            <circle cx="12" cy="12" r="3"></circle>
-          </svg>
-          <span>Appearance &amp; Reading</span>
-        </button>
         <button class="settings-cat-btn" type="button" role="tab" data-settings-cat="course" aria-selected="false">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
@@ -845,58 +841,7 @@
         </form>
       </div>
 
-      <!-- Category 2: Appearance & Reading -->
-      <div id="settings-cat-reading" class="settings-pane">
-        <div class="field" style="margin-bottom: 16px;">
-          <label>Color Theme</label>
-          <div class="theme-switcher" role="group" aria-label="Color Theme">
-            <button class="theme-btn" type="button" data-theme-pick="violet" title="Violet Studio">
-              <span class="theme-swatch" style="background: linear-gradient(135deg, #7C3AED, #FAF5FF);"></span>
-              <span>Violet</span>
-            </button>
-            <button class="theme-btn" type="button" data-theme-pick="midnight" title="Midnight Dark">
-              <span class="theme-swatch" style="background: linear-gradient(135deg, #0B1020, #8B5CF6);"></span>
-              <span>Dark</span>
-            </button>
-            <button class="theme-btn" type="button" data-theme-pick="parchment" title="Warm Parchment">
-              <span class="theme-swatch" style="background: linear-gradient(135deg, #B45309, #FAF6EE);"></span>
-              <span>Paper</span>
-            </button>
-            <button class="theme-btn" type="button" data-theme-pick="forest" title="Forest Focus">
-              <span class="theme-swatch" style="background: linear-gradient(135deg, #059669, #F2FBF7);"></span>
-              <span>Forest</span>
-            </button>
-          </div>
-        </div>
-
-        <div class="setting-toggle-list">
-          <div class="setting-toggle-row">
-            <div>
-              <div class="setting-toggle-title">Bionic Reading</div>
-              <div class="field-hint">Bold word prefixes in tutor explanations for faster scanning and higher focus.</div>
-            </div>
-            <button id="btn-bionic-toggle" class="switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle Bionic Reading">
-              <span class="switch-knob"></span>
-            </button>
-          </div>
-
-          <div class="setting-toggle-row">
-            <div>
-              <div class="setting-toggle-title">Focus Mode</div>
-              <div class="field-hint">Hide sidebars and center the chat for distraction-free deep study (Esc to exit).</div>
-            </div>
-            <button id="btn-focus-switch" class="switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle Focus Mode">
-              <span class="switch-knob"></span>
-            </button>
-          </div>
-        </div>
-
-        <div class="modal-footer" style="margin-top: 18px;">
-          <button class="btn btn-primary" type="button" data-close="modal-settings">Done</button>
-        </div>
-      </div>
-
-      <!-- Category 3: Active Course Settings -->
+      <!-- Category 2: Active Course Settings -->
       <div id="settings-cat-course" class="settings-pane">
         <div id="settings-course-empty" class="helper-text">
           Open a course first to configure its tutor tone, mastery goal, or delete the course.
@@ -937,6 +882,80 @@
           </div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Floating Reading Settings -->
+  <button id="btn-reading-settings" class="rs-trigger" type="button" aria-label="Reading settings" aria-expanded="false" aria-controls="reading-panel" aria-haspopup="dialog" title="Reading settings">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <line x1="4" y1="6" x2="20" y2="6"></line><circle cx="9" cy="6" r="2.2" fill="var(--color-card)"></circle>
+      <line x1="4" y1="12" x2="20" y2="12"></line><circle cx="15" cy="12" r="2.2" fill="var(--color-card)"></circle>
+      <line x1="4" y1="18" x2="20" y2="18"></line><circle cx="8" cy="18" r="2.2" fill="var(--color-card)"></circle>
+    </svg>
+  </button>
+  <div id="reading-panel" class="rs-panel" role="dialog" aria-label="Reading settings" tabindex="-1">
+    <div class="rs-head">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <line x1="4" y1="6" x2="20" y2="6"></line><circle cx="9" cy="6" r="2.2" fill="var(--color-card)"></circle>
+      <line x1="4" y1="12" x2="20" y2="12"></line><circle cx="15" cy="12" r="2.2" fill="var(--color-card)"></circle>
+      <line x1="4" y1="18" x2="20" y2="18"></line><circle cx="8" cy="18" r="2.2" fill="var(--color-card)"></circle>
+    </svg>
+      <h2 class="rs-title">Reading settings</h2>
+      <button id="btn-reading-close" class="rs-esc" type="button" aria-label="Close reading settings">Esc</button>
+    </div>
+    <div class="rs-body">
+      <div id="rs-swatches" class="rs-swatches" role="group" aria-label="Theme swatches"></div>
+      <div class="rs-row">
+        <label class="rs-label" for="rs-theme-select">Theme</label>
+        <select id="rs-theme-select" class="rs-select"></select>
+      </div>
+      <div class="rs-row">
+        <label class="rs-label" for="rs-font-select">Font</label>
+        <select id="rs-font-select" class="rs-select">
+          <option value="dm">DM Sans (default)</option>
+          <option value="inter">Inter</option>
+          <option value="atkinson">Atkinson Hyperlegible</option>
+          <option value="literata">Literata (serif)</option>
+          <option value="source-serif">Source Serif 4 (serif)</option>
+          <option value="mono">JetBrains Mono (mono)</option>
+        </select>
+      </div>
+      <div class="rs-row">
+        <span class="rs-label" id="rs-size-label">Size</span>
+        <div class="rs-stepper" role="group" aria-labelledby="rs-size-label">
+          <button id="rs-size-dec" class="rs-step-btn" type="button" aria-label="Smaller text">A&minus;</button>
+          <span id="rs-size-val" class="rs-step-val" aria-live="polite">4/7</span>
+          <button id="rs-size-inc" class="rs-step-btn" type="button" aria-label="Larger text">A+</button>
+        </div>
+      </div>
+      <div class="rs-row">
+        <span class="rs-label" id="rs-margin-label">Margin</span>
+        <div class="rs-stepper" role="group" aria-labelledby="rs-margin-label">
+          <button id="rs-margin-dec" class="rs-step-btn" type="button" aria-label="Narrower reading width">Narrow</button>
+          <span id="rs-margin-val" class="rs-step-val" aria-live="polite">4/5</span>
+          <button id="rs-margin-inc" class="rs-step-btn" type="button" aria-label="Wider reading width">Wide</button>
+        </div>
+      </div>
+      <div class="rs-row">
+        <span class="rs-label" id="rs-bold-label">Bold</span>
+        <button id="rs-bold" class="rs-switch" type="button" role="switch" aria-checked="false" aria-labelledby="rs-bold-label"></button>
+      </div>
+      <div class="rs-row">
+        <span class="rs-label" id="rs-bionic-label">Bionic</span>
+        <button id="rs-bionic" class="rs-switch" type="button" role="switch" aria-checked="false" aria-labelledby="rs-bionic-label"></button>
+      </div>
+      <div class="rs-row">
+        <span class="rs-label" id="rs-focus-label">Focus</span>
+        <button id="rs-focus" class="rs-switch" type="button" role="switch" aria-checked="false" aria-labelledby="rs-focus-label"></button>
+      </div>
+      <div id="rs-row-fullscreen" class="rs-row">
+        <span class="rs-label" id="rs-fullscreen-label">Full screen</span>
+        <button id="rs-fullscreen" class="rs-switch" type="button" role="switch" aria-checked="false" aria-labelledby="rs-fullscreen-label"></button>
+      </div>
+    </div>
+    <div class="rs-foot">
+      <button id="btn-reading-reset" class="btn btn-ghost btn-sm" type="button">Reset to defaults</button>
+      <span class="rs-note">Saved in your local database</span>
     </div>
   </div>
 

@@ -775,7 +775,6 @@ Return ONLY valid JSON:
 
 pub struct CourseSpec {
     pub topic: String,
-    pub category: String,
     pub goal: String,
     pub modules: Vec<ModuleSeed>,
 }
@@ -800,7 +799,6 @@ Return ONLY valid JSON:
   "courses": [
     {{
       "topic": "Course Title",
-      "category": "Category",
       "goal": "Role in the overall goal",
       "modules": [
         {{ "name": "Module 1", "units": ["Unit 1.1", "Unit 1.2", "Unit 1.3"] }},
@@ -822,7 +820,6 @@ Return ONLY valid JSON:
                     let mut specs = Vec::new();
                     for c in courses.iter().take(5) {
                         let topic = c["topic"].as_str().unwrap_or(goal_title).to_string();
-                        let category = c["category"].as_str().unwrap_or("Roadmap").to_string();
                         let goal = c["goal"].as_str().unwrap_or(goal_title).to_string();
                         let mut mods = Vec::new();
                         if let Some(marr) = c["modules"].as_array() {
@@ -852,7 +849,7 @@ Return ONLY valid JSON:
                         if mods.is_empty() {
                             mods = fallback_course_modules(&topic);
                         }
-                        specs.push(CourseSpec { topic, category, goal, modules: mods });
+                        specs.push(CourseSpec { topic, goal, modules: mods });
                     }
                     return (specs, format!("ai:{prov}/{used_m}"));
                 }
@@ -860,19 +857,16 @@ Return ONLY valid JSON:
     let fallback = vec![
         CourseSpec {
             topic: format!("{goal_title}: Core Foundations"),
-            category: "Foundations".into(),
             goal: format!("Build rock-solid fundamentals for {goal_title}"),
             modules: fallback_course_modules(&format!("{goal_title} Foundations")),
         },
         CourseSpec {
             topic: format!("{goal_title}: Applied Practice & Systems"),
-            category: "Practice".into(),
             goal: format!("Apply core concepts to real-world problems in {goal_title}"),
             modules: fallback_course_modules(&format!("{goal_title} Practice")),
         },
         CourseSpec {
             topic: format!("{goal_title}: Advanced Mastery & Interviews"),
-            category: "Mastery".into(),
             goal: format!("Handle edge cases, trade-offs, and assessments for {goal_title}"),
             modules: fallback_course_modules(&format!("{goal_title} Mastery")),
         },

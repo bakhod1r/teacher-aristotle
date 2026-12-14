@@ -1,5 +1,159 @@
 // Teacher Aristotle — Mastery Learning Studio Frontend
 
+// ---------- Preferences (SQLite is the source of truth; localStorage is a boot cache) ----------
+
+const prefs = (() => {
+  const TYPES = {
+    theme: "s", read_font: "s", read_size: "n", read_margin: "n", read_bold: "b", bionic: "b",
+    focus: "b", sidebar_collapsed: "b", inspector_width: "n", inspector_min: "b", collapsed_courses: "a",
+  };
+  const mem = {};
+  const pending = {};
+  let timer = null;
+  let errorShown = false;
+  let quiet = 0;
+
+  const cacheKey = (k) => `aristotle_${k}`;
+  const encode = (v) => (typeof v === "boolean" ? (v ? "1" : "0") : Array.isArray(v) ? JSON.stringify(v) : String(v));
+  function decode(key, raw) {
+    if (raw === null || raw === undefined) return undefined;
+    const t = TYPES[key];
+    if (t === "b") return raw === "1";
+    if (t === "n") { const n = Number(raw); return Number.isFinite(n) ? n : undefined; }
+    if (t === "a") {
+      try { const a = JSON.parse(raw); return Array.isArray(a) ? a.filter((x) => typeof x === "string") : undefined; } catch { return undefined; }
+    }
+    return String(raw);
+  }
+  // Accept only values of the expected type from the server.
+  function coerce(key, v) {
+    const t = TYPES[key];
+    if (t === "b") return typeof v === "boolean" ? v : v === 1 || v === "1" ? true : v === 0 || v === "0" ? false : undefined;
+    if (t === "n") { const n = Number(v); return v !== null && v !== "" && Number.isFinite(n) ? n : undefined; }
+    if (t === "a") return Array.isArray(v) ? v.filter((x) => typeof x === "string") : undefined;
+    if (t === "s") return typeof v === "string" ? v : undefined;
+    return undefined;
+  }
+  function cacheWrite(key, value) {
+    try {
+      if (value === null || value === undefined) localStorage.removeItem(cacheKey(key));
+      else localStorage.setItem(cacheKey(key), encode(value));
+    } catch { /* storage unavailable: memory only */ }
+  }
+
+  // Seed memory from the cache so the first render matches the pre-paint head script.
+  for (const key of Object.keys(TYPES)) {
+    try {
+      const v = decode(key, localStorage.getItem(cacheKey(key)));
+      if (v !== undefined) mem[key] = v;
+    } catch { /* ignore */ }
+  }
+  const localSnapshot = { ...mem };
+
+  function send(body, keepalive) {
+    return fetch("/api/prefs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      keepalive: Boolean(keepalive),
+    }).then((res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    });
+  }
+  function fail() {
+    if (errorShown) return;
+    errorShown = true;
+    showToast("Could not save settings", true);
+  }
+  function flush(keepalive = false) {
+    clearTimeout(timer);
+    timer = null;
+    const keys = Object.keys(pending);
+    if (!keys.length) return Promise.resolve();
+    const batch = {};
+    for (const k of keys) { batch[k] = pending[k]; delete pending[k]; }
+    return send({ prefs: batch }, keepalive).catch(() => {
+      // Keep local state; re-queue (without clobbering newer changes) so the next change retries.
+      for (const k of keys) if (!(k in pending)) pending[k] = batch[k];
+      fail();
+    });
+  }
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(() => flush(false), 400);
+  }
+
+  const api_ = {
+    get(key, fallback) {
+      return key in mem ? mem[key] : fallback;
+    },
+    // value === null deletes the key.
+    set(key, value) {
+      if (!(key in TYPES)) return;
+      const del = value === null || value === undefined;
+      if (del ? !(key in mem) && !(key in pending) : JSON.stringify(mem[key]) === JSON.stringify(value)) return;
+      if (del) delete mem[key];
+      else mem[key] = value;
+      cacheWrite(key, del ? null : value);
+      if (quiet) return;
+      pending[key] = del ? null : value;
+      schedule();
+    },
+    // Run fn so that prefs.set only updates memory + cache (no server write).
+    quietly(fn) {
+      quiet++;
+      try { return fn(); } finally { quiet--; }
+    },
+    async load() {
+      let server;
+      try {
+        const res = await fetch("/api/prefs");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        server = data && typeof data.prefs === "object" && data.prefs ? data.prefs : {};
+      } catch {
+        return false; // offline / older backend: keep working from the cache
+      }
+      const keys = Object.keys(server);
+      if (!keys.length) {
+        // First run after this feature: migrate whatever the cache held.
+        if (Object.keys(localSnapshot).length) {
+          for (const k of Object.keys(localSnapshot)) pending[k] = localSnapshot[k];
+          flush(false);
+        }
+        return true;
+      }
+      for (const key of keys) {
+        const v = coerce(key, server[key]);
+        if (v === undefined) continue;
+        mem[key] = v;
+        cacheWrite(key, v);
+      }
+      return true;
+    },
+    // Clears everything (not used by the reading panel, which resets only its own keys).
+    async reset() {
+      for (const k of Object.keys(mem)) { delete mem[k]; cacheWrite(k, null); }
+      for (const k of Object.keys(pending)) delete pending[k];
+      clearTimeout(timer);
+      try {
+        const res = await fetch("/api/prefs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reset: true }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      } catch { fail(); }
+    },
+    flushNow: () => flush(true),
+  };
+  window.addEventListener("pagehide", () => flush(true));
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flush(true);
+  });
+  return api_;
+})();
+
 const state = {
   dashboard: null,
   providers: null,
@@ -8,17 +162,15 @@ const state = {
   sendingChat: false,
   bionicMode: false,
   focusMode: false,
-  timerSeconds: 45 * 60,
-  timerRunning: false,
-  timerInterval: null,
-  timerEndAt: 0,
-  timerWarned: false,
   pomoMode: "focus",
   pomoDurationMin: 25,
   pomoSeconds: 25 * 60,
   pomoRunning: false,
   pomoInterval: null,
   pomoEndAt: 0,
+  pomoWarned: false,
+  pomoCourseSlug: "",
+  pomoBaseTitle: "",
   obStep: 1,
   obBusy: false,
 };
@@ -126,7 +278,22 @@ async function api(path, options = {}) {
   return data;
 }
 
-const VALID_THEMES = ["violet", "midnight", "parchment", "forest"];
+// Mirrors the [data-theme] blocks in styles.css (swatch preview only; the real values live in CSS).
+const THEMES = [
+  { id: "violet", name: "Violet Studio", bg: "#FAF5FF", primary: "#7C3AED" },
+  { id: "midnight", name: "Midnight", bg: "#0B1020", primary: "#8B5CF6" },
+  { id: "parchment", name: "Parchment", bg: "#FAF6EE", primary: "#B45309" },
+  { id: "forest", name: "Forest", bg: "#F2FBF7", primary: "#059669" },
+  { id: "paper", name: "Paper", bg: "#FFFFFF", primary: "#111111" },
+  { id: "mist", name: "Mist", bg: "#F1F4F8", primary: "#3B5B92" },
+  { id: "sand", name: "Sand", bg: "#FBF5EE", primary: "#AE4128" },
+  { id: "mint", name: "Mint", bg: "#F1FBF6", primary: "#0B6B4A" },
+  { id: "galaxy", name: "Galaxy", bg: "#05060F", primary: "#818CF8" },
+  { id: "graphite", name: "Graphite", bg: "#121212", primary: "#E5E5E5" },
+  { id: "ocean", name: "Ocean", bg: "#0A1822", primary: "#38BDF8" },
+  { id: "amber", name: "Amber", bg: "#140E08", primary: "#F59E0B" },
+];
+const VALID_THEMES = THEMES.map((t) => t.id);
 
 function applyTheme(theme) {
   const chosen = VALID_THEMES.includes(theme) ? theme : "violet";
@@ -135,30 +302,22 @@ function applyTheme(theme) {
   } else {
     document.documentElement.setAttribute("data-theme", chosen);
   }
-  localStorage.setItem("aristotle_theme", chosen);
-  document.querySelectorAll("[data-theme-pick]").forEach((btn) => {
-    const isActive = btn.dataset.themePick === chosen;
-    btn.classList.toggle("active", isActive);
-    btn.setAttribute("aria-pressed", isActive ? "true" : "false");
-  });
+  prefs.set("theme", chosen);
+  syncThemeControls(chosen);
 }
 
 function setBionicMode(enabled) {
   state.bionicMode = Boolean(enabled);
   document.body.classList.toggle("bionic-mode", state.bionicMode);
-  localStorage.setItem("aristotle_bionic", state.bionicMode ? "1" : "0");
-  const btn = $("btn-bionic-toggle");
-  if (btn) {
-    btn.classList.toggle("active", state.bionicMode);
-    btn.setAttribute("aria-checked", state.bionicMode ? "true" : "false");
-  }
+  prefs.set("bionic", state.bionicMode);
+  $("rs-bionic")?.setAttribute("aria-checked", state.bionicMode ? "true" : "false");
   if (state.currentCourse) renderChatMessages();
 }
 
 function setFocusMode(enabled) {
   state.focusMode = Boolean(enabled);
   document.body.classList.toggle("focus-mode", state.focusMode);
-  localStorage.setItem("aristotle_focus", state.focusMode ? "1" : "0");
+  prefs.set("focus", state.focusMode);
   const btn = $("btn-focus-toggle");
   if (btn) {
     btn.classList.toggle("active", state.focusMode);
@@ -166,17 +325,245 @@ function setFocusMode(enabled) {
     const label = btn.querySelector("span");
     if (label) label.textContent = state.focusMode ? "Exit Focus" : "Focus";
   }
-  const sw = $("btn-focus-switch");
-  if (sw) {
-    sw.classList.toggle("active", state.focusMode);
-    sw.setAttribute("aria-checked", state.focusMode ? "true" : "false");
+  $("rs-focus")?.setAttribute("aria-checked", state.focusMode ? "true" : "false");
+}
+
+// ---------- Reading settings panel ----------
+
+const READ_FONTS = {
+  dm: { href: null },
+  inter: { href: "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" },
+  atkinson: { href: "https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400;1,700&display=swap" },
+  literata: { href: "https://fonts.googleapis.com/css2?family=Literata:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap" },
+  "source-serif": { href: "https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap" },
+  mono: { href: null }, // JetBrains Mono is already loaded in <head>
+};
+const READ_SIZE = { min: 1, max: 7, def: 4 };
+const READ_MARGIN = { min: 1, max: 5, def: 4 };
+const readPrefs = { font: "dm", size: READ_SIZE.def, margin: READ_MARGIN.def, bold: false };
+const loadedFontLinks = new Set();
+
+function clampStep(value, range) {
+  const n = Math.round(Number(value));
+  return Number.isFinite(n) && n >= range.min && n <= range.max ? n : range.def;
+}
+
+function syncThemeControls(theme) {
+  document.querySelectorAll("#rs-swatches .rs-swatch").forEach((btn) => {
+    btn.setAttribute("aria-pressed", btn.dataset.theme === theme ? "true" : "false");
+  });
+  const sel = $("rs-theme-select");
+  if (sel) sel.value = theme;
+}
+
+function ensureReadFontLoaded(key) {
+  const href = READ_FONTS[key]?.href;
+  if (!href || loadedFontLinks.has(href)) return;
+  loadedFontLinks.add(href);
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = href;
+  document.head.appendChild(link);
+}
+
+function setReadAttr(name, value, isDefault) {
+  const root = document.documentElement;
+  if (isDefault) root.removeAttribute(name);
+  else root.setAttribute(name, String(value));
+}
+
+function setReadFont(key) {
+  readPrefs.font = Object.hasOwn(READ_FONTS, key) ? key : "dm";
+  ensureReadFontLoaded(readPrefs.font);
+  setReadAttr("data-rfont", readPrefs.font, readPrefs.font === "dm");
+  prefs.set("read_font", readPrefs.font);
+  const sel = $("rs-font-select");
+  if (sel) sel.value = readPrefs.font;
+}
+
+function setReadSize(step) {
+  readPrefs.size = clampStep(step, READ_SIZE);
+  setReadAttr("data-rsize", readPrefs.size, readPrefs.size === READ_SIZE.def);
+  prefs.set("read_size", readPrefs.size);
+  const val = $("rs-size-val");
+  if (val) val.textContent = `${readPrefs.size}/${READ_SIZE.max}`;
+  const dec = $("rs-size-dec");
+  const inc = $("rs-size-inc");
+  if (dec) dec.disabled = readPrefs.size <= READ_SIZE.min;
+  if (inc) inc.disabled = readPrefs.size >= READ_SIZE.max;
+}
+
+function setReadMargin(step) {
+  readPrefs.margin = clampStep(step, READ_MARGIN);
+  setReadAttr("data-rmargin", readPrefs.margin, readPrefs.margin === READ_MARGIN.def);
+  prefs.set("read_margin", readPrefs.margin);
+  const val = $("rs-margin-val");
+  if (val) val.textContent = `${readPrefs.margin}/${READ_MARGIN.max}`;
+  const dec = $("rs-margin-dec");
+  const inc = $("rs-margin-inc");
+  if (dec) dec.disabled = readPrefs.margin <= READ_MARGIN.min;
+  if (inc) inc.disabled = readPrefs.margin >= READ_MARGIN.max;
+}
+
+function setReadBold(enabled) {
+  readPrefs.bold = Boolean(enabled);
+  setReadAttr("data-rbold", "1", !readPrefs.bold);
+  prefs.set("read_bold", readPrefs.bold);
+  $("rs-bold")?.setAttribute("aria-checked", readPrefs.bold ? "true" : "false");
+}
+
+function loadReadingPrefs() {
+  setReadFont(prefs.get("read_font", "dm"));
+  setReadSize(prefs.get("read_size", READ_SIZE.def));
+  setReadMargin(prefs.get("read_margin", READ_MARGIN.def));
+  setReadBold(prefs.get("read_bold", false) === true);
+}
+
+function readingPanelOpen() {
+  return Boolean($("reading-panel")?.classList.contains("open"));
+}
+
+function openReadingPanel() {
+  const panel = $("reading-panel");
+  if (!panel) return;
+  panel.classList.add("open");
+  $("btn-reading-settings")?.setAttribute("aria-expanded", "true");
+  panel.focus({ preventScroll: true });
+}
+
+function closeReadingPanel(restoreFocus = true) {
+  const panel = $("reading-panel");
+  if (!panel || !panel.classList.contains("open")) return;
+  const hadFocus = panel.contains(document.activeElement);
+  panel.classList.remove("open");
+  const trigger = $("btn-reading-settings");
+  trigger?.setAttribute("aria-expanded", "false");
+  if (trigger && (restoreFocus || hadFocus)) trigger.focus();
+}
+
+function syncFullscreenSwitch() {
+  $("rs-fullscreen")?.setAttribute("aria-checked", document.fullscreenElement ? "true" : "false");
+}
+
+async function toggleFullscreen() {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await document.documentElement.requestFullscreen();
+  } catch (err) {
+    showToast(`Full screen failed: ${err?.message || err}`, true);
   }
+  syncFullscreenSwitch();
+}
+
+async function resetReadingSettings() {
+  // Apply defaults to the UI without saving, then delete just the reading keys server-side.
+  prefs.quietly(() => {
+    applyTheme("violet");
+    setReadFont("dm");
+    setReadSize(READ_SIZE.def);
+    setReadMargin(READ_MARGIN.def);
+    setReadBold(false);
+    setBionicMode(false);
+    setFocusMode(false);
+  });
+  for (const k of ["theme", "read_font", "read_size", "read_margin", "read_bold", "bionic", "focus"]) prefs.set(k, null);
+  if (document.fullscreenElement) {
+    try {
+      await document.exitFullscreen();
+    } catch {
+      /* ignore: already leaving fullscreen */
+    }
+  }
+  syncFullscreenSwitch();
+  showToast("Reading settings reset to defaults");
+}
+
+function initReadingPanel() {
+  const panel = $("reading-panel");
+  const trigger = $("btn-reading-settings");
+  if (!panel || !trigger) return;
+
+  const swatches = $("rs-swatches");
+  const select = $("rs-theme-select");
+  for (const t of THEMES) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "rs-swatch";
+    btn.dataset.theme = t.id;
+    btn.title = t.name;
+    btn.setAttribute("aria-label", t.name);
+    btn.setAttribute("aria-pressed", "false");
+    btn.style.setProperty("--sw-bg", t.bg);
+    btn.style.setProperty("--sw-dot", t.primary);
+    btn.addEventListener("click", () => applyTheme(t.id));
+    swatches.appendChild(btn);
+    const opt = document.createElement("option");
+    opt.value = t.id;
+    opt.textContent = t.name;
+    select.appendChild(opt);
+  }
+  select.addEventListener("change", () => applyTheme(select.value));
+  syncThemeControls(prefs.get("theme", "violet"));
+
+  $("rs-font-select").addEventListener("change", (e) => setReadFont(e.target.value));
+  $("rs-size-dec").addEventListener("click", () => setReadSize(readPrefs.size - 1));
+  $("rs-size-inc").addEventListener("click", () => setReadSize(readPrefs.size + 1));
+  $("rs-margin-dec").addEventListener("click", () => setReadMargin(readPrefs.margin - 1));
+  $("rs-margin-inc").addEventListener("click", () => setReadMargin(readPrefs.margin + 1));
+  $("rs-bold").addEventListener("click", () => setReadBold(!readPrefs.bold));
+  $("rs-bionic").addEventListener("click", () => {
+    setBionicMode(!state.bionicMode);
+    showToast(state.bionicMode ? "Bionic Reading enabled" : "Bionic Reading disabled");
+  });
+  $("rs-focus").addEventListener("click", () => {
+    setFocusMode(!state.focusMode);
+    showToast(state.focusMode ? "Focus Mode on (Esc to exit)" : "Focus Mode off");
+  });
+
+  if (document.fullscreenEnabled) {
+    $("rs-fullscreen").addEventListener("click", toggleFullscreen);
+    document.addEventListener("fullscreenchange", syncFullscreenSwitch);
+    syncFullscreenSwitch();
+  } else {
+    $("rs-row-fullscreen").classList.add("hidden");
+  }
+
+  $("btn-reading-reset").addEventListener("click", resetReadingSettings);
+  $("btn-reading-close").addEventListener("click", () => closeReadingPanel(true));
+  trigger.addEventListener("click", () => (readingPanelOpen() ? closeReadingPanel(true) : openReadingPanel()));
+
+  // Outside click closes (the trigger toggles itself, so it is excluded here).
+  document.addEventListener("pointerdown", (e) => {
+    if (!readingPanelOpen()) return;
+    if (panel.contains(e.target) || trigger.contains(e.target)) return;
+    closeReadingPanel(false);
+  });
+  // Capture phase + stopPropagation: Esc closes the panel before the Focus Mode handler can act.
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key === "Escape" && readingPanelOpen()) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeReadingPanel(true);
+      }
+    },
+    true
+  );
+}
+
+function applyInspectorPrefs() {
+  const grid = document.querySelector(".studio-grid");
+  if (!grid) return;
+  const w = Number(prefs.get("inspector_width", 0));
+  if (w >= 260 && w <= 620) grid.style.setProperty("--inspector-width", `${w}px`);
+  grid.classList.toggle("inspector-minimized", prefs.get("inspector_min", false) === true);
 }
 
 function setSidebarCollapsed(collapsed) {
   const isCollapsed = Boolean(collapsed);
   document.body.classList.toggle("sidebar-collapsed", isCollapsed);
-  localStorage.setItem("aristotle_sidebar_collapsed", isCollapsed ? "1" : "0");
+  prefs.set("sidebar_collapsed", isCollapsed);
 }
 
 // ---------- Data Loading ----------
@@ -277,7 +664,7 @@ async function openCourse(slug) {
     const course = await api(`/api/courses/${encodeURIComponent(slug)}`);
     state.currentCourse = course;
     expandCourses(ancestorSlugs(course));
-    resetTimer((course.minutes || 45) * 60);
+    applyCourseDuration(course);
     showView("course");
     renderSidebarCourses();
     renderCourseStudio();
@@ -427,18 +814,12 @@ function renderSettingsModal() {
 // ---------- Course tree helpers ----------
 
 function loadCollapsedCourses() {
-  try {
-    const raw = JSON.parse(localStorage.getItem("aristotle_collapsed_courses") || "[]");
-    return new Set(Array.isArray(raw) ? raw.filter((s) => typeof s === "string") : []);
-  } catch {
-    return new Set();
-  }
+  const raw = prefs.get("collapsed_courses", []);
+  return new Set(Array.isArray(raw) ? raw.filter((s) => typeof s === "string") : []);
 }
 
 function saveCollapsedCourses() {
-  try {
-    localStorage.setItem("aristotle_collapsed_courses", JSON.stringify(Array.from(state.collapsedCourses)));
-  } catch {}
+  prefs.set("collapsed_courses", Array.from(state.collapsedCourses));
 }
 
 function expandCourses(slugs) {
@@ -785,7 +1166,6 @@ function renderCourseStudio() {
     : `Target ${c.target}% · Focus: ${c.focus_unit || "Not set"}${c.goal ? " · " + c.goal : ""}`;
   $("course-tone-select").value = c.tone || "balanced";
   $("btn-diagnostic").classList.toggle("hidden", Boolean(c.is_container) || !(c.modules || []).length);
-  $("score-focus-label").textContent = c.focus_unit || "select a unit in Skill Map";
 
   renderChatMessages();
   renderSkillMap();
@@ -1035,14 +1415,55 @@ function renderPomodoroStats(stats) {
   $("pomo-today-stats").textContent = `${stats.today_count} pomodoro${stats.today_count === 1 ? "" : "s"} · ${stats.today_minutes} min focused today`;
 }
 
+const POMO_PRESETS = { 15: "sprint", 25: "focus", 90: "deep" };
+
+function pomoIsPaused() {
+  return !state.pomoRunning && state.pomoSeconds > 0 && state.pomoSeconds < state.pomoDurationMin * 60;
+}
+
 function updatePomodoroDisplay() {
   const total = state.pomoDurationMin * 60;
   const circ = 2 * Math.PI * 52;
   const ratio = total > 0 ? state.pomoSeconds / total : 0;
-  $("pomo-display").textContent = formatClock(state.pomoSeconds);
-  $("pomo-ring-fill").style.strokeDashoffset = String(circ * (1 - ratio));
+  const clock = formatClock(state.pomoSeconds);
   const labels = { sprint: "Quick Sprint", focus: "Pomodoro", deep: "Deep Work" };
-  $("pomo-mode-label").textContent = labels[state.pomoMode] || "Focus";
+  const running = state.pomoRunning;
+  const mid = pomoIsPaused();
+
+  // Dashboard card
+  const disp = $("pomo-display");
+  if (disp) disp.textContent = clock;
+  const ring = $("pomo-ring-fill");
+  if (ring) ring.style.strokeDashoffset = String(circ * (1 - ratio));
+  const sub = $("pomo-mode-label");
+  if (sub) sub.textContent = labels[state.pomoMode] || "Focus";
+  const tbtn = $("btn-pomo-toggle");
+  if (tbtn) tbtn.textContent = running ? "Pause" : mid ? "Resume" : "Start Focus";
+
+  // Studio pill
+  const pill = $("btn-studio-pomo");
+  if (pill) {
+    pill.classList.toggle("active", running);
+    pill.setAttribute("aria-pressed", running ? "true" : "false");
+    pill.setAttribute(
+      "aria-label",
+      running
+        ? `Pause focus timer, ${clock} left`
+        : mid
+          ? `Resume focus timer, ${clock} left`
+          : `Start ${state.pomoDurationMin} minute focus timer`
+    );
+  }
+  const ptime = $("studio-pomo-time");
+  if (ptime) ptime.textContent = clock;
+  const bar = $("studio-pomo-bar");
+  if (bar) bar.style.transform = `scaleX(${running || mid ? Math.max(0, Math.min(1, 1 - ratio)) : 0})`;
+  const rbtn = $("btn-studio-pomo-reset");
+  if (rbtn) rbtn.classList.toggle("hidden", !mid && !(state.pomoSeconds <= 0));
+
+  // Document title
+  if (!state.pomoBaseTitle) state.pomoBaseTitle = document.title;
+  document.title = running ? `${clock} · ${state.pomoBaseTitle}` : state.pomoBaseTitle;
 }
 
 function setPomodoroMode(mode, minutes) {
@@ -1051,21 +1472,30 @@ function setPomodoroMode(mode, minutes) {
   state.pomoMode = mode;
   state.pomoDurationMin = minutes;
   state.pomoSeconds = minutes * 60;
-  $("btn-pomo-toggle").textContent = "Start Focus";
+  state.pomoWarned = false;
   document.querySelectorAll("[data-pomo-mode]").forEach((b) => {
-    b.classList.toggle("active", b.dataset.pomoMode === mode);
+    b.classList.toggle("active", b.dataset.pomoMode === mode && Number(b.dataset.pomoMin) === minutes);
   });
   updatePomodoroDisplay();
 }
 
+function applyCourseDuration(course) {
+  if (state.pomoRunning || pomoIsPaused()) return;
+  const min = Number(course?.minutes) || 0;
+  if (!min) return;
+  if (POMO_PRESETS[min]) setPomodoroMode(POMO_PRESETS[min], min);
+  else setPomodoroMode("focus", min);
+}
+
 async function completePomodoroSession() {
+  const slug = state.pomoCourseSlug || "";
   try {
     const res = await api("/api/pomodoro/complete", {
       method: "POST",
       body: JSON.stringify({
         mode: state.pomoMode,
         duration_minutes: state.pomoDurationMin,
-        course_slug: state.currentCourse?.slug || "",
+        course_slug: slug,
       }),
     });
     renderPomodoroStats(res.pomodoro);
@@ -1080,13 +1510,18 @@ function tickPomodoro() {
   if (!state.pomoRunning) return;
   const remaining = Math.max(0, Math.ceil((state.pomoEndAt - Date.now()) / 1000));
   state.pomoSeconds = remaining;
-  updatePomodoroDisplay();
   if (remaining === 0) {
     clearInterval(state.pomoInterval);
     state.pomoRunning = false;
-    $("btn-pomo-toggle").textContent = "Start Focus";
+    updatePomodoroDisplay();
     completePomodoroSession();
+    return;
   }
+  if (!state.pomoWarned && remaining <= 300 && state.pomoDurationMin > 10) {
+    state.pomoWarned = true;
+    showToast("5 minutes left in your session!");
+  }
+  updatePomodoroDisplay();
 }
 
 function togglePomodoro() {
@@ -1095,16 +1530,22 @@ function togglePomodoro() {
     if (!state.pomoRunning) return; // finished just now
     clearInterval(state.pomoInterval);
     state.pomoRunning = false;
-    $("btn-pomo-toggle").textContent = "Resume";
+    updatePomodoroDisplay();
   } else {
     if (state.pomoSeconds <= 0) state.pomoSeconds = state.pomoDurationMin * 60;
+    if (!pomoIsPaused()) state.pomoCourseSlug = state.currentCourse?.slug || "";
     state.pomoRunning = true;
     state.pomoEndAt = Date.now() + state.pomoSeconds * 1000;
-    $("btn-pomo-toggle").textContent = "Pause";
+    // Already inside the last 5 minutes (resume): do not warn again.
+    state.pomoWarned = state.pomoSeconds <= 300;
     clearInterval(state.pomoInterval);
     state.pomoInterval = setInterval(tickPomodoro, 500);
     updatePomodoroDisplay();
   }
+}
+
+function resetPomodoro() {
+  setPomodoroMode(state.pomoMode, state.pomoDurationMin);
 }
 
 function renderHabits(habits) {
@@ -1146,56 +1587,12 @@ function renderHabits(habits) {
     .join("");
 }
 
-// ---------- Timer ----------
+// ---------- Clock ----------
 
 function formatClock(sec) {
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
-
-function resetTimer(seconds) {
-  clearInterval(state.timerInterval);
-  state.timerRunning = false;
-  state.timerSeconds = seconds;
-  $("timer-display").textContent = formatClock(seconds);
-  $("btn-timer-toggle").textContent = "Start";
-}
-
-function tickTimer() {
-  if (!state.timerRunning) return;
-  const remaining = Math.max(0, Math.ceil((state.timerEndAt - Date.now()) / 1000));
-  state.timerSeconds = remaining;
-  $("timer-display").textContent = formatClock(remaining);
-  if (remaining === 0) {
-    clearInterval(state.timerInterval);
-    state.timerRunning = false;
-    $("btn-timer-toggle").textContent = "Start";
-    showToast("Session time is up! Great work today.");
-  } else if (remaining <= 300 && !state.timerWarned) {
-    state.timerWarned = true;
-    showToast("5 minutes left in your session!");
-  }
-}
-
-function toggleTimer() {
-  if (state.timerRunning) {
-    tickTimer();
-    if (!state.timerRunning) return; // finished just now
-    clearInterval(state.timerInterval);
-    state.timerRunning = false;
-    $("btn-timer-toggle").textContent = "Resume";
-  } else {
-    if (state.timerSeconds <= 0) state.timerSeconds = (state.currentCourse?.minutes || 45) * 60;
-    state.timerRunning = true;
-    state.timerEndAt = Date.now() + state.timerSeconds * 1000;
-    // Already inside the last 5 minutes: do not warn again.
-    state.timerWarned = state.timerSeconds <= 300;
-    $("btn-timer-toggle").textContent = "Pause";
-    clearInterval(state.timerInterval);
-    state.timerInterval = setInterval(tickTimer, 500);
-    $("timer-display").textContent = formatClock(state.timerSeconds);
-  }
 }
 
 // ---------- Chat & Actions ----------
@@ -1244,33 +1641,6 @@ async function sendChatMessage(text) {
   } finally {
     state.sendingChat = false;
     setChatBusy(false);
-  }
-}
-
-async function manualScore(result, kind) {
-  const c = state.currentCourse;
-  if (!c) return;
-  const unitCode = c.focus_unit;
-  if (!unitCode) {
-    showToast("Select a focus unit in Skill Map first.", true);
-    return;
-  }
-  try {
-    const res = await api(`/api/courses/${encodeURIComponent(c.slug)}/score`, {
-      method: "POST",
-      body: JSON.stringify({
-        unit_code: unitCode,
-        result,
-        kind,
-        note: `Manual ${result} (${kind})`,
-      }),
-    });
-    state.currentCourse = res.course;
-    renderCourseStudio();
-    loadDashboard();
-    showToast(`${res.unit_code}: ${res.before}% → ${res.after}%`);
-  } catch (err) {
-    showToast(err.message, true);
   }
 }
 
@@ -1807,10 +2177,6 @@ function bindEvents() {
   document.querySelectorAll("[data-settings-cat]").forEach((btn) => {
     btn.addEventListener("click", () => setSettingsCategory(btn.dataset.settingsCat));
   });
-  $("btn-focus-switch")?.addEventListener("click", () => {
-    setFocusMode(!state.focusMode);
-    showToast(state.focusMode ? "Focus Mode on (Esc to exit)" : "Focus Mode off");
-  });
   $("btn-new-course").addEventListener("click", () => openCreateModal("course"));
   $("btn-dash-course").addEventListener("click", () => openCreateModal("course"));
   $("btn-dash-goal").addEventListener("click", () => openCreateModal("goal"));
@@ -1837,22 +2203,13 @@ function bindEvents() {
   $("btn-header-new").addEventListener("click", () => openCreateModal("course"));
   $("btn-back-dash").addEventListener("click", () => showView("dashboard"));
 
-  // Theme switcher
-  document.querySelectorAll("[data-theme-pick]").forEach((btn) => {
-    btn.addEventListener("click", () => applyTheme(btn.dataset.themePick));
-  });
-
-  // Bionic Reading & Focus Mode
-  $("btn-bionic-toggle")?.addEventListener("click", () => {
-    setBionicMode(!state.bionicMode);
-    showToast(state.bionicMode ? "Bionic Reading enabled" : "Bionic Reading disabled");
-  });
+  // Focus Mode pill in the studio header (theme/bionic/etc. live in the Reading settings panel)
   $("btn-focus-toggle")?.addEventListener("click", () => {
     setFocusMode(!state.focusMode);
     showToast(state.focusMode ? "Focus Mode on (Esc to exit)" : "Focus Mode off");
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && state.focusMode) {
+    if (e.key === "Escape" && state.focusMode && !readingPanelOpen()) {
       setFocusMode(false);
     }
   });
@@ -1873,18 +2230,12 @@ function bindEvents() {
   const studioGrid = document.querySelector(".studio-grid");
   const resizer = $("studio-resizer");
   const minMaxBtn = $("btn-inspector-minmax");
-  const savedWidth = Number(localStorage.getItem("aristotle_inspector_width"));
-  if (studioGrid && savedWidth >= 260 && savedWidth <= 620) {
-    studioGrid.style.setProperty("--inspector-width", `${savedWidth}px`);
-  }
-  if (studioGrid && localStorage.getItem("aristotle_inspector_min") === "1") {
-    studioGrid.classList.add("inspector-minimized");
-  }
+  applyInspectorPrefs();
 
   function toggleInspectorMinMax() {
     if (!studioGrid) return;
     const minimized = studioGrid.classList.toggle("inspector-minimized");
-    localStorage.setItem("aristotle_inspector_min", minimized ? "1" : "0");
+    prefs.set("inspector_min", minimized);
   }
 
   minMaxBtn?.addEventListener("click", (e) => {
@@ -1897,7 +2248,7 @@ function bindEvents() {
     e.preventDefault();
     studioGrid.classList.remove("inspector-minimized");
     studioGrid.classList.add("is-dragging");
-    localStorage.setItem("aristotle_inspector_min", "0");
+    prefs.set("inspector_min", false);
     resizer.classList.add("dragging");
     resizer.setPointerCapture?.(e.pointerId);
 
@@ -1906,7 +2257,7 @@ function bindEvents() {
       const raw = rect.right - ev.clientX;
       const clamped = Math.max(260, Math.min(620, Math.round(raw)));
       studioGrid.style.setProperty("--inspector-width", `${clamped}px`);
-      localStorage.setItem("aristotle_inspector_width", String(clamped));
+      prefs.set("inspector_width", clamped); // debounced: one POST after the drag settles
     };
     const onUp = () => {
       resizer.classList.remove("dragging");
@@ -1925,7 +2276,9 @@ function bindEvents() {
     });
   });
   $("btn-pomo-toggle")?.addEventListener("click", togglePomodoro);
-  $("btn-pomo-reset")?.addEventListener("click", () => setPomodoroMode(state.pomoMode, state.pomoDurationMin));
+  $("btn-pomo-reset")?.addEventListener("click", resetPomodoro);
+  $("btn-studio-pomo")?.addEventListener("click", togglePomodoro);
+  $("btn-studio-pomo-reset")?.addEventListener("click", resetPomodoro);
   $("btn-pomo-complete")?.addEventListener("click", completePomodoroSession);
 
   // Habit Tracker form
@@ -1974,7 +2327,6 @@ function bindEvents() {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       tickPomodoro();
-      tickTimer();
     }
   });
 
@@ -2195,11 +2547,6 @@ function bindEvents() {
     }
   });
 
-  // Manual Score Buttons
-  document.querySelectorAll(".score-btn").forEach((btn) => {
-    btn.addEventListener("click", () => manualScore(btn.dataset.result, btn.dataset.kind));
-  });
-
   // Term Form
   $("term-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -2221,10 +2568,6 @@ function bindEvents() {
       showToast(err.message, true);
     }
   });
-
-  // Timer Buttons
-  $("btn-timer-toggle").addEventListener("click", toggleTimer);
-  $("btn-timer-reset").addEventListener("click", () => resetTimer((state.currentCourse?.minutes || 45) * 60));
 
   // New Single Course Form
   $("form-new-course").addEventListener("submit", async (e) => {
@@ -2361,11 +2704,21 @@ function bindEvents() {
 // ---------- Boot ----------
 
 async function init() {
-  applyTheme(localStorage.getItem("aristotle_theme") || "violet");
-  setSidebarCollapsed(localStorage.getItem("aristotle_sidebar_collapsed") === "1");
-  setBionicMode(localStorage.getItem("aristotle_bionic") === "1");
-  setFocusMode(localStorage.getItem("aristotle_focus") === "1");
+  const applyAllPrefs = () =>
+    prefs.quietly(() => {
+      applyTheme(prefs.get("theme", "violet"));
+      loadReadingPrefs();
+      setSidebarCollapsed(prefs.get("sidebar_collapsed", false) === true);
+      setBionicMode(prefs.get("bionic", false) === true);
+      setFocusMode(prefs.get("focus", false) === true);
+      applyInspectorPrefs();
+      state.collapsedCourses = loadCollapsedCourses();
+    });
+  initReadingPanel();
+  applyAllPrefs(); // from the localStorage cache
   bindEvents();
+  // Server (SQLite) wins when it has values; failure keeps the cache.
+  if (await prefs.load()) applyAllPrefs();
   try {
     await Promise.all([loadProviders(), loadDashboard()]);
   } catch (err) {

@@ -179,6 +179,74 @@ async fn api_settings(State(st): State<SharedState>, Json(body): Json<Value>) ->
     Json(get_providers_status(&st.db)).into_response()
 }
 
+// ---------- UI preferences (theme, reading settings, layout) ----------
+
+const PREFS_KEY: &str = "ui_prefs";
+const PREFS_MAX_KEYS: usize = 64;
+const PREFS_MAX_BYTES: usize = 16 * 1024;
+
+fn load_prefs(db: &AristotleDB) -> serde_json::Map<String, Value> {
+    serde_json::from_str::<Value>(&db.get_setting(PREFS_KEY, "{}"))
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// Merges `patch` into `current`: scalars and small arrays of strings are stored, `null` deletes a key.
+fn merge_prefs(mut current: serde_json::Map<String, Value>, patch: &serde_json::Map<String, Value>) -> Result<serde_json::Map<String, Value>, String> {
+    for (k, v) in patch {
+        let key_ok = !k.is_empty() && k.len() <= 48 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !key_ok {
+            return Err(format!("Invalid preference key: {k}"));
+        }
+        match v {
+            Value::Null => {
+                current.remove(k);
+            }
+            Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+                current.insert(k.clone(), v.clone());
+            }
+            Value::Array(items) if items.iter().all(|i| i.is_string()) => {
+                current.insert(k.clone(), v.clone());
+            }
+            _ => return Err(format!("Unsupported value for preference: {k}")),
+        }
+    }
+    if current.len() > PREFS_MAX_KEYS {
+        return Err("Too many preferences".into());
+    }
+    Ok(current)
+}
+
+async fn api_get_prefs(State(st): State<SharedState>) -> Json<Value> {
+    Json(json!({ "prefs": load_prefs(&st.db) }))
+}
+
+async fn api_set_prefs(State(st): State<SharedState>, Json(body): Json<Value>) -> Response {
+    // {"reset": true} clears everything; {"prefs": {...}} merges.
+    if body.get("reset").and_then(|v| v.as_bool()) == Some(true) {
+        return match st.db.set_setting(PREFS_KEY, "{}") {
+            Ok(()) => Json(json!({ "prefs": {} })).into_response(),
+            Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+    }
+    let Some(patch) = body.get("prefs").and_then(|v| v.as_object()) else {
+        return err_resp(StatusCode::BAD_REQUEST, "Expected {\"prefs\": {...}}");
+    };
+    let merged = match merge_prefs(load_prefs(&st.db), patch) {
+        Ok(m) => m,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let raw = Value::Object(merged.clone()).to_string();
+    if raw.len() > PREFS_MAX_BYTES {
+        return err_resp(StatusCode::BAD_REQUEST, "Preferences are too large");
+    }
+    match st.db.set_setting(PREFS_KEY, &raw) {
+        Ok(()) => Json(json!({ "prefs": merged })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 // ---------- Courses ----------
 
 async fn api_list_courses(State(st): State<SharedState>) -> Json<Value> {
@@ -192,27 +260,12 @@ async fn api_create_course(State(st): State<SharedState>, Json(body): Json<Value
     }
     let language = body.get("language").and_then(|v| v.as_str()).unwrap_or("Auto");
     let goal = body.get("goal").and_then(|v| v.as_str()).unwrap_or("");
-    let mut category = body
-        .get("category")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("")
-        .to_string();
     let mut parent_id = None;
     if let Some(pslug) = body.get("parent").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-        match st.db.course_id_category(pslug) {
-            Some((pid, pcat)) => {
-                parent_id = Some(pid);
-                if category.is_empty() {
-                    category = pcat;
-                }
-            }
+        match st.db.course_id_by_slug(pslug) {
+            Some(pid) => parent_id = Some(pid),
             None => return err_resp(StatusCode::BAD_REQUEST, format!("Parent course not found: {pslug}")),
         }
-    }
-    if category.is_empty() {
-        category = "General".into();
     }
     let target = body.get("target").and_then(|v| v.as_i64()).unwrap_or(80);
     let tone = body.get("tone").and_then(|v| v.as_str()).unwrap_or("balanced");
@@ -237,7 +290,7 @@ async fn api_create_course(State(st): State<SharedState>, Json(body): Json<Value
 
     match st
         .db
-        .create_course_in(topic, language, goal, &category, target, tone, minutes, None, parent_id, &modules)
+        .create_course_in(topic, language, goal, target, tone, minutes, None, parent_id, &modules)
     {
         Ok(course) => (
             StatusCode::CREATED,
@@ -264,11 +317,10 @@ async fn api_patch_course(
     let target = body.get("target").and_then(|v| v.as_i64());
     let minutes = body.get("minutes").and_then(|v| v.as_i64());
     let language = body.get("language").and_then(|v| v.as_str());
-    let category = body.get("category").and_then(|v| v.as_str());
     let parent = body.get("parent").and_then(|v| v.as_str());
     match st
         .db
-        .update_course_settings(&slug, tone, target, minutes, language, category, parent)
+        .update_course_settings(&slug, tone, target, minutes, language, parent)
     {
         Ok(c) => Json(c).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
@@ -484,12 +536,11 @@ async fn api_clear_chat(State(st): State<SharedState>, AxumPath(slug): AxumPath<
 fn make_container(
     db: &AristotleDB,
     title: &str,
-    category: &str,
     language: &str,
     target: i64,
     goal_id: Option<i64>,
 ) -> Option<Value> {
-    db.create_course(title, language, "", category, target, "balanced", 45, goal_id, &[]).ok()
+    db.create_course(title, language, "", target, "balanced", 45, goal_id, &[]).ok()
 }
 
 async fn api_generate_goal(State(st): State<SharedState>, Json(body): Json<Value>) -> Response {
@@ -513,7 +564,7 @@ async fn api_generate_goal(State(st): State<SharedState>, Json(body): Json<Value
     let (specs, gen_source) =
         generate_goal_roadmap(&st.http, &st.db, title, desc, provider, model).await;
 
-    let parent = make_container(&st.db, title, "Roadmap", language, target, gid);
+    let parent = make_container(&st.db, title, language, target, gid);
     let parent_id = parent.as_ref().and_then(|p| p["id"].as_i64());
     let mut created_courses = Vec::new();
     for spec in specs {
@@ -521,7 +572,6 @@ async fn api_generate_goal(State(st): State<SharedState>, Json(body): Json<Value
             &spec.topic,
             language,
             &spec.goal,
-            if parent_id.is_some() { "Roadmap" } else { &spec.category },
             target,
             "balanced",
             45,
@@ -602,10 +652,10 @@ async fn api_diag_finish(
     }
 
     let mut created = Vec::new();
-    if let Some((pid, _)) = st.db.course_id_category(&slug) {
+    if let Some(pid) = st.db.course_id_by_slug(&slug) {
         let mut existing = st.db.child_topics(pid);
         let s = |k: &str, d: &str| course[k].as_str().unwrap_or(d).to_string();
-        let (category, language, tone) = (s("category", "General"), s("language", "English"), s("tone", "balanced"));
+        let (language, tone) = (s("language", "English"), s("tone", "balanced"));
         let minutes = course["minutes"].as_i64().unwrap_or(45);
         let target = course["target"].as_i64().unwrap_or(80);
         for g in select_weak(&grades) {
@@ -614,7 +664,7 @@ async fn api_diag_finish(
                 continue;
             }
             let goal = format!("Close the gap: {}", g.verdict);
-            if let Ok(c) = st.db.create_course_in(&t, &language, &goal, &category, target, &tone, minutes, None, Some(pid), &g.outline) {
+            if let Ok(c) = st.db.create_course_in(&t, &language, &goal, target, &tone, minutes, None, Some(pid), &g.outline) {
                 existing.push(t);
                 created.push(c);
             }
@@ -735,15 +785,6 @@ fn capitalize(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
-fn goal_category(goal: &str) -> String {
-    let g = goal.trim();
-    if g.chars().count() <= 40 {
-        g.to_string()
-    } else {
-        format!("{}…", g.chars().take(39).collect::<String>().trim_end())
-    }
-}
-
 async fn api_onboarding(State(st): State<SharedState>, Json(body): Json<Value>) -> Response {
     let goal = body.get("goal").and_then(|v| v.as_str()).unwrap_or("").trim();
     if goal.is_empty() {
@@ -778,8 +819,7 @@ async fn api_onboarding(State(st): State<SharedState>, Json(body): Json<Value>) 
     let gid = goal_rec["id"].as_i64();
     let (specs, gen_source) = generate_goal_roadmap(&st.http, &st.db, goal, &desc, None, None).await;
 
-    let category = goal_category(goal);
-    let parent = make_container(&st.db, goal, &category, language, level_target(level), gid);
+    let parent = make_container(&st.db, goal, language, level_target(level), gid);
     let parent_id = parent.as_ref().and_then(|p| p["id"].as_i64());
     let mut courses = Vec::new();
     for spec in specs {
@@ -787,8 +827,6 @@ async fn api_onboarding(State(st): State<SharedState>, Json(body): Json<Value>) 
             &spec.topic,
             language,
             &spec.goal,
-            // Group the whole roadmap under one sidebar category named after the goal.
-            &category,
             level_target(level),
             style,
             minutes,
@@ -944,6 +982,7 @@ async fn main() {
         .route("/api/dashboard", get(api_dashboard))
         .route("/api/providers", get(api_providers))
         .route("/api/settings", post(api_settings))
+        .route("/api/prefs", get(api_get_prefs).post(api_set_prefs))
         .route("/api/courses", get(api_list_courses).post(api_create_course))
         .route(
             "/api/courses/{slug}",
@@ -975,6 +1014,19 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prefs_merge_rules() {
+        let cur = serde_json::Map::new();
+        let patch = json!({"theme": "galaxy", "read_size": 5, "bold": true, "collapsed": ["a", "b"]});
+        let m = merge_prefs(cur, patch.as_object().unwrap()).unwrap();
+        assert_eq!(m["theme"], "galaxy");
+        assert_eq!(m["collapsed"], json!(["a", "b"]));
+        let m = merge_prefs(m, json!({"theme": null}).as_object().unwrap()).unwrap();
+        assert!(!m.contains_key("theme"));
+        assert!(merge_prefs(m.clone(), json!({"bad key": 1}).as_object().unwrap()).is_err());
+        assert!(merge_prefs(m, json!({"x": {"nested": 1}}).as_object().unwrap()).is_err());
+    }
+
     use super::*;
 
     #[test]

@@ -303,7 +303,6 @@ impl AristotleDB {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 slug TEXT UNIQUE NOT NULL,
                 topic TEXT NOT NULL,
-                category TEXT DEFAULT 'General',
                 language TEXT DEFAULT 'English',
                 goal TEXT DEFAULT '',
                 goal_id INTEGER REFERENCES goals(id) ON DELETE SET NULL,
@@ -430,6 +429,20 @@ impl AristotleDB {
             .map_err(|e| format!("Schema migration error: {e}"))?;
         }
 
+        // Legacy: the flat `category` column was removed; drop it from old databases.
+        let has_category = conn
+            .prepare("PRAGMA table_info(courses)")
+            .and_then(|mut stmt| {
+                let names: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.flatten().collect();
+                Ok(names.iter().any(|n| n == "category"))
+            })
+            .unwrap_or(false);
+        if has_category
+            && let Err(e) = conn.execute("ALTER TABLE courses DROP COLUMN category", [])
+        {
+            eprintln!("Warning: could not drop legacy courses.category column: {e}");
+        }
+
         let hcount: i64 = conn
             .query_row("SELECT COUNT(*) FROM habits", [], |r| r.get(0))
             .unwrap_or(0);
@@ -529,8 +542,8 @@ impl AristotleDB {
             .map(|s| s.to_string())
             .unwrap_or_else(today_iso);
         conn.execute(
-            r#"INSERT INTO courses(slug, topic, category, language, goal, target, tone, minutes, focus_unit, status, created_at, updated_at)
-               VALUES (?1, ?2, 'Imported', ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?9)"#,
+            r#"INSERT INTO courses(slug, topic, language, goal, target, tone, minutes, focus_unit, status, created_at, updated_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?9)"#,
             params![
                 slug,
                 data.get("topic").and_then(|v| v.as_str()).unwrap_or(slug),
@@ -713,24 +726,21 @@ impl AristotleDB {
         topic: &str,
         language: &str,
         goal: &str,
-        category: &str,
         target: i64,
         tone: &str,
         minutes: i64,
         goal_id: Option<i64>,
         modules: &[ModuleSeed],
     ) -> Result<Value, String> {
-        self.create_course_in(topic, language, goal, category, target, tone, minutes, goal_id, None, modules)
+        self.create_course_in(topic, language, goal, target, tone, minutes, goal_id, None, modules)
     }
 
-    /// Looks up `(id, category)` of a course by slug.
-    pub fn course_id_category(&self, slug: &str) -> Option<(i64, String)> {
+    /// Looks up the id of a course by slug.
+    pub fn course_id_by_slug(&self, slug: &str) -> Option<i64> {
         let conn = self.conn.lock().ok()?;
-        conn.query_row("SELECT id, category FROM courses WHERE slug = ?1", params![slug], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })
-        .optional()
-        .ok()?
+        conn.query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get::<_, i64>(0))
+            .optional()
+            .ok()?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -739,7 +749,6 @@ impl AristotleDB {
         topic: &str,
         language: &str,
         goal: &str,
-        category: &str,
         target: i64,
         tone: &str,
         minutes: i64,
@@ -754,12 +763,11 @@ impl AristotleDB {
             let final_slug = Self::unique_slug_locked(conn, topic);
             let ts = now_iso();
             conn.execute(
-                r#"INSERT INTO courses(slug, topic, category, language, goal, goal_id, parent_id, target, tone, minutes, focus_unit, status, created_at, updated_at)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?11, ?7, ?8, ?9, NULL, 'active', ?10, ?10)"#,
+                r#"INSERT INTO courses(slug, topic, language, goal, goal_id, parent_id, target, tone, minutes, focus_unit, status, created_at, updated_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?10, ?6, ?7, ?8, NULL, 'active', ?9, ?9)"#,
                 params![
                     final_slug,
                     topic.trim(),
-                    if category.trim().is_empty() { "General" } else { category.trim() },
                     if language.trim().is_empty() { "English" } else { language.trim() },
                     goal.trim(),
                     goal_id,
@@ -879,7 +887,7 @@ impl AristotleDB {
 
         let (cid, mut course_map) = conn
             .query_row(
-                r#"SELECT id, slug, topic, category, language, goal, goal_id, target, tone, minutes, focus_unit, status, created_at, updated_at, parent_id
+                r#"SELECT id, slug, topic, language, goal, goal_id, target, tone, minutes, focus_unit, status, created_at, updated_at, parent_id
                    FROM courses WHERE slug = ?1"#,
                 params![slug],
                 |r| {
@@ -888,18 +896,17 @@ impl AristotleDB {
                         "id": id,
                         "slug": r.get::<_, String>(1)?,
                         "topic": r.get::<_, String>(2)?,
-                        "category": r.get::<_, String>(3)?,
-                        "language": r.get::<_, String>(4)?,
-                        "goal": r.get::<_, String>(5)?,
-                        "goal_id": r.get::<_, Option<i64>>(6)?,
-                        "target": r.get::<_, i64>(7)?,
-                        "tone": r.get::<_, String>(8)?,
-                        "minutes": r.get::<_, i64>(9)?,
-                        "focus_unit": r.get::<_, Option<String>>(10)?,
-                        "status": r.get::<_, String>(11)?,
-                        "created_at": r.get::<_, String>(12)?,
-                        "updated_at": r.get::<_, String>(13)?,
-                        "parent_id": r.get::<_, Option<i64>>(14)?,
+                        "language": r.get::<_, String>(3)?,
+                        "goal": r.get::<_, String>(4)?,
+                        "goal_id": r.get::<_, Option<i64>>(5)?,
+                        "target": r.get::<_, i64>(6)?,
+                        "tone": r.get::<_, String>(7)?,
+                        "minutes": r.get::<_, i64>(8)?,
+                        "focus_unit": r.get::<_, Option<String>>(9)?,
+                        "status": r.get::<_, String>(10)?,
+                        "created_at": r.get::<_, String>(11)?,
+                        "updated_at": r.get::<_, String>(12)?,
+                        "parent_id": r.get::<_, Option<i64>>(13)?,
                     });
                     Ok((id, obj))
                 },
@@ -1230,7 +1237,6 @@ impl AristotleDB {
         target: Option<i64>,
         minutes: Option<i64>,
         language: Option<&str>,
-        category: Option<&str>,
         parent: Option<&str>,
     ) -> Result<Value, String> {
         {
@@ -1271,10 +1277,6 @@ impl AristotleDB {
             if let Some(lang) = language
                 && !lang.trim().is_empty() {
                     let _ = conn.execute("UPDATE courses SET language = ?1 WHERE id = ?2", params![lang.trim(), cid]);
-                }
-            if let Some(cat) = category
-                && !cat.trim().is_empty() {
-                    let _ = conn.execute("UPDATE courses SET category = ?1 WHERE id = ?2", params![cat.trim(), cid]);
                 }
             let _ = conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![now_iso(), cid]);
         }
@@ -1826,33 +1828,6 @@ impl AristotleDB {
             .map(|c| c["terms"].as_array().map(|a| a.len()).unwrap_or(0))
             .sum();
 
-        // Group courses by category
-        let mut cat_map: HashMap<String, Vec<f64>> = HashMap::new();
-        for c in learnable.iter().copied() {
-            let cat = c["category"]
-                .as_str()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("General")
-                .to_string();
-            cat_map
-                .entry(cat)
-                .or_default()
-                .push(c["overall"].as_f64().unwrap_or(0.0));
-        }
-        let mut categories: Vec<Value> = cat_map
-            .into_iter()
-            .map(|(name, scores)| {
-                let avg = if scores.is_empty() {
-                    0
-                } else {
-                    half_up(scores.iter().sum::<f64>() / scores.len() as f64)
-                };
-                json!({ "name": name, "course_count": scores.len(), "overall": avg })
-            })
-            .collect();
-        categories.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-
         json!({
             "stats": {
                 "overall_mastery": overall_mastery,
@@ -1862,7 +1837,6 @@ impl AristotleDB {
                 "open_gaps": open_gaps,
                 "terms_learned": terms_learned,
             },
-            "categories": categories,
             "goals": goals,
             "courses": courses,
             "habits": habits,
@@ -1924,7 +1898,6 @@ mod tests {
                 "Rust Async",
                 "English",
                 "Backend",
-                "Systems",
                 80,
                 "balanced",
                 45,
@@ -1957,7 +1930,7 @@ mod tests {
     fn one_unit_course(db: &AristotleDB, score: i64) -> String {
         let c = db
             .create_course(
-                "Gap Test", "English", "", "Test", 80, "balanced", 45, None,
+                "Gap Test", "English", "", 80, "balanced", 45, None,
                 &[ModuleSeed {
                     name: "M".into(),
                     diag: Some(score),
@@ -2018,8 +1991,8 @@ mod tests {
         assert_eq!(slugify("Квантовая Механика"), "квантовая-механика");
         assert_eq!(slugify("  !!! "), "course");
         let db = temp_db();
-        let a = db.create_course("Алгебра", "Russian", "", "x", 80, "balanced", 45, None, &[]).unwrap();
-        let b = db.create_course("Геометрия", "Russian", "", "x", 80, "balanced", 45, None, &[]).unwrap();
+        let a = db.create_course("Алгебра", "Russian", "", 80, "balanced", 45, None, &[]).unwrap();
+        let b = db.create_course("Геометрия", "Russian", "", 80, "balanced", 45, None, &[]).unwrap();
         assert_eq!(a["slug"].as_str().unwrap(), "алгебра");
         assert_eq!(b["slug"].as_str().unwrap(), "геометрия");
     }
@@ -2103,7 +2076,7 @@ mod tests {
     fn test_activity_and_export_db() {
         let db = temp_db();
         let c = db
-            .create_course("T", "English", "", "G", 80, "balanced", 45, None, &[ModuleSeed {
+            .create_course("T", "English", "", 80, "balanced", 45, None, &[ModuleSeed {
                 name: "M".into(),
                 diag: Some(50),
                 units: vec![UnitSeed { name: "U".into(), score: Some(50) }],
@@ -2123,7 +2096,7 @@ mod tests {
         assert!(a["streak"].as_i64().unwrap() >= 1);
     }
 
-    fn mk(db: &AristotleDB, topic: &str, cat: &str, parent: Option<i64>, score: Option<i64>) -> Value {
+    fn mk(db: &AristotleDB, topic: &str, parent: Option<i64>, score: Option<i64>) -> Value {
         let mods: Vec<ModuleSeed> = score
             .map(|sc| {
                 vec![ModuleSeed {
@@ -2133,19 +2106,19 @@ mod tests {
                 }]
             })
             .unwrap_or_default();
-        db.create_course_in(topic, "English", "", cat, 80, "balanced", 45, None, parent, &mods)
+        db.create_course_in(topic, "English", "", 80, "balanced", 45, None, parent, &mods)
             .unwrap()
     }
 
     #[test]
     fn test_hierarchy_fields_and_rollup() {
         let db = temp_db();
-        let root = mk(&db, "Root", "Cat", None, None);
+        let root = mk(&db, "Root", None, None);
         let rid = root["id"].as_i64().unwrap();
-        let a = mk(&db, "Kid A", "Cat", Some(rid), Some(40));
-        let b = mk(&db, "Kid B", "Cat", Some(rid), Some(80));
+        let a = mk(&db, "Kid A", Some(rid), Some(40));
+        let b = mk(&db, "Kid B", Some(rid), Some(80));
         let aid = a["id"].as_i64().unwrap();
-        let grand = mk(&db, "Grand", "Cat", Some(aid), Some(60));
+        let grand = mk(&db, "Grand", Some(aid), Some(60));
         assert_eq!(grand["depth"], 2);
         assert_eq!(grand["parent_slug"], "kid-a");
         assert_eq!(grand["path"], json!([{"slug":"root","topic":"Root"},{"slug":"kid-a","topic":"Kid A"}]));
@@ -2175,10 +2148,10 @@ mod tests {
     #[test]
     fn test_parent_cycles_detach_and_delete() {
         let db = temp_db();
-        let r = mk(&db, "Root", "Cat", None, Some(50));
-        let a = mk(&db, "Kid", "Cat", r["id"].as_i64(), Some(50));
-        let _g = mk(&db, "Grand", "Cat", a["id"].as_i64(), Some(50));
-        let set = |slug: &str, p: &str| db.update_course_settings(slug, None, None, None, None, None, Some(p));
+        let r = mk(&db, "Root", None, Some(50));
+        let a = mk(&db, "Kid", r["id"].as_i64(), Some(50));
+        let _g = mk(&db, "Grand", a["id"].as_i64(), Some(50));
+        let set = |slug: &str, p: &str| db.update_course_settings(slug, None, None, None, None, Some(p));
         assert!(set("root", "root").unwrap_err().contains("own parent"));
         assert!(set("root", "grand").unwrap_err().contains("descendants"));
         assert!(set("root", "nope").unwrap_err().contains("not found"));
@@ -2196,16 +2169,18 @@ mod tests {
     }
 
     #[test]
-    fn test_inherited_category_helper_and_dashboard_excludes_containers() {
+    fn test_dashboard_excludes_containers_and_has_no_categories() {
         let db = temp_db();
-        let r = mk(&db, "Folder", "Shared", None, None);
-        assert_eq!(db.course_id_category("folder").unwrap().1, "Shared");
-        mk(&db, "Leaf", "Shared", r["id"].as_i64(), Some(100));
+        let r = mk(&db, "Folder", None, None);
+        assert_eq!(db.course_id_by_slug("folder"), r["id"].as_i64());
+        assert!(db.course_id_by_slug("nope").is_none());
+        assert!(r.get("category").is_none());
+        mk(&db, "Leaf", r["id"].as_i64(), Some(100));
         let d = db.get_dashboard();
         assert_eq!(d["stats"]["active_courses"], 1);
         assert_eq!(d["stats"]["overall_mastery"], 100);
         assert_eq!(d["stats"]["mastered_courses"], 1);
-        assert_eq!(d["categories"][0]["course_count"], 1);
+        assert!(d.get("categories").is_none());
         assert_eq!(d["courses"].as_array().unwrap().len(), 2);
     }
 
@@ -2226,11 +2201,50 @@ mod tests {
         let c = db.get_course_detail("old").unwrap();
         assert!(c["parent_id"].is_null());
         assert_eq!(c["depth"], 0);
-        let child = mk(&db, "New", "General", c["id"].as_i64(), Some(10));
+        let child = mk(&db, "New", c["id"].as_i64(), Some(10));
         assert_eq!(child["parent_slug"], "old");
         drop(db);
         // reopening is a no-op
         AristotleDB::open(Some(p)).unwrap();
+    }
+
+    #[test]
+    fn test_migration_drops_category_column() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let p = std::env::temp_dir().join(format!("aristotle_migcat_{}_{nanos}.db", std::process::id()));
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(
+                "CREATE TABLE goals (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT DEFAULT '', target_date TEXT DEFAULT '', status TEXT DEFAULT 'active', created_at TEXT NOT NULL);
+                 CREATE TABLE courses (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT UNIQUE NOT NULL, topic TEXT NOT NULL, category TEXT DEFAULT 'General', language TEXT DEFAULT 'English', goal TEXT DEFAULT '', goal_id INTEGER REFERENCES goals(id) ON DELETE SET NULL, parent_id INTEGER REFERENCES courses(id) ON DELETE SET NULL, target INTEGER DEFAULT 80, tone TEXT DEFAULT 'balanced', minutes INTEGER DEFAULT 45, focus_unit TEXT DEFAULT NULL, status TEXT DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 INSERT INTO courses(slug, topic, category, language, goal, target, tone, minutes, created_at, updated_at) VALUES ('old', 'Old', 'Legacy', 'French', 'g', 90, 'strict', 30, 'x', 'x');",
+            )
+            .unwrap();
+        }
+        let has_cat = |p: &PathBuf| {
+            let c = Connection::open(p).unwrap();
+            let mut st = c.prepare("PRAGMA table_info(courses)").unwrap();
+            let v: Vec<String> = st.query_map([], |r| r.get::<_, String>(1)).unwrap().flatten().collect();
+            v.iter().any(|n| n == "category")
+        };
+        assert!(has_cat(&p));
+        let db = AristotleDB::open(Some(p.clone())).unwrap();
+        assert!(!has_cat(&p));
+        let c = db.get_course_detail("old").unwrap();
+        assert_eq!(c["topic"], "Old");
+        assert_eq!(c["language"], "French");
+        assert_eq!(c["goal"], "g");
+        assert_eq!(c["target"], 90);
+        assert_eq!(c["tone"], "strict");
+        assert_eq!(c["minutes"], 30);
+        assert!(c.get("category").is_none());
+        let n = mk(&db, "Fresh", c["id"].as_i64(), Some(10));
+        assert_eq!(n["parent_slug"], "old");
+        drop(db);
+        let db = AristotleDB::open(Some(p.clone())).unwrap();
+        assert!(!has_cat(&p));
+        assert_eq!(db.get_course_detail("old").unwrap()["topic"], "Old");
+        assert!(db.get_course_detail("fresh").is_some());
     }
 
     #[test]
@@ -2240,7 +2254,7 @@ mod tests {
             ModuleSeed { name: "M1".into(), diag: Some(10), units: vec![UnitSeed { name: "U1".into(), score: Some(95) }, UnitSeed { name: "U2".into(), score: Some(20) }] },
             ModuleSeed { name: "M2".into(), diag: None, units: vec![] },
         ];
-        let c = db.create_course_in("Root", "English", "", "Cat", 80, "balanced", 45, None, None, &mods).unwrap();
+        let c = db.create_course_in("Root", "English", "", 80, "balanced", 45, None, None, &mods).unwrap();
         let slug = c["slug"].as_str().unwrap();
         db.apply_placement(slug, &[(1, 120), (2, 35)]).unwrap();
         let d = db.get_course_detail(slug).unwrap();
@@ -2260,7 +2274,7 @@ mod tests {
         for run in 0..2 {
             let existing = db.child_topics(pid);
             if !crate::ai::topic_exists(&existing, " FIX m2 ") {
-                db.create_course_in("Fix M2", "English", "Close the gap: x", "Cat", 80, "balanced", 45, None, Some(pid), &crate::ai::fallback_course_modules("M2")).unwrap();
+                db.create_course_in("Fix M2", "English", "Close the gap: x", 80, "balanced", 45, None, Some(pid), &crate::ai::fallback_course_modules("M2")).unwrap();
             } else {
                 assert_eq!(run, 1);
             }
