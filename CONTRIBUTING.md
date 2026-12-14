@@ -130,6 +130,18 @@ script commands exist, so a renamed or removed command must change in both.
 - Do not commit databases, `.env` files, API keys, or screenshots that show
   your own courses.
 
+## Releasing (maintainers)
+
+1. Set the new version in `webapp-rs/Cargo.toml`, run `cargo build` so
+   `Cargo.lock` follows, and add a `CHANGELOG.md` entry. Merge to `main`.
+2. Tag that commit and push the tag: `git tag v0.6.2 && git push origin v0.6.2`.
+   The tag must equal the crate version with a `v` in front.
+3. The `release` workflow builds the binaries, publishes the GitHub release with
+   `SHA256SUMS`, and commits the new `url` and `sha256` to
+   `Formula/teacher-aristotle.rb` on `main`.
+
+`install.sh` and Homebrew serve the new version as soon as the workflow ends.
+
 ## License
 
 By contributing you agree that your contribution is released under the MIT

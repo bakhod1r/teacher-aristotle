@@ -240,12 +240,11 @@ cp -R teacher-aristotle/teacher-aristotle ~/.claude/skills/</code></pre>
         <div class="way">
           <span class="tag">In your browser</span>
           <h3>Web studio</h3>
-          <p>A local app in one Rust binary. Needs a Rust toolchain to build; runs on <code>127.0.0.1</code> only by default.</p>
-          <pre><code>git clone https://github.com/bakhod1r/teacher-aristotle
-cd teacher-aristotle/webapp-rs
-cargo build --release
-./target/release/teacher-aristotle-web</code></pre>
-          <p style="margin-top:14px">Open <code>http://127.0.0.1:3847</code>. On macOS, <code>scripts/install-macos.sh</code> builds it and starts it at login. See the <a href="https://github.com/bakhod1r/teacher-aristotle/blob/main/webapp-rs/README.md">web studio README</a>.</p>
+          <p>A local app in one Rust binary; runs on <code>127.0.0.1</code> only by default. Install with Homebrew on macOS or Linux:</p>
+          <pre><code>brew tap bakhod1r/teacher-aristotle https://github.com/bakhod1r/teacher-aristotle
+brew install teacher-aristotle
+brew services start teacher-aristotle</code></pre>
+          <p style="margin-top:14px">Open <code>http://127.0.0.1:3847</code>. Without Homebrew, the <a href="https://github.com/bakhod1r/teacher-aristotle/blob/main/install.sh">install script</a> downloads a checked binary, and the <a href="https://github.com/bakhod1r/teacher-aristotle/blob/main/webapp-rs/README.md">web studio README</a> covers building from source.</p>
         </div>
       </div>
     </div>

@@ -108,6 +108,27 @@ The same method as a local web app: one Rust binary that serves a browser UI on
 `127.0.0.1` and keeps everything in one SQLite file on your machine. The tutor
 is an AI provider you choose (Gemini API, the Claude CLI, or the Claude API).
 
+Homebrew (macOS and Linux; builds from source, Homebrew brings its own Rust):
+
+```bash
+brew tap bakhod1r/teacher-aristotle https://github.com/bakhod1r/teacher-aristotle
+brew install teacher-aristotle
+brew services start teacher-aristotle   # run now and at login
+```
+
+Install script (downloads the release binary for your machine and checks its
+SHA-256; builds from source when there is no binary for your platform):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bakhod1r/teacher-aristotle/main/install.sh | sh
+teacher-aristotle-web
+```
+
+The script installs to `~/.local/bin`. Add `| sh -s -- --skill` to install the
+agent skill as well, or `--help` to see every option.
+
+From source (Rust 1.88 or newer):
+
 ```bash
 git clone https://github.com/bakhod1r/teacher-aristotle
 cd teacher-aristotle/webapp-rs
@@ -115,7 +136,7 @@ cargo build --release
 ./target/release/teacher-aristotle-web
 ```
 
-Then open http://127.0.0.1:3847. It needs Rust 1.88 or newer on macOS or Linux.
+Then open http://127.0.0.1:3847.
 Providers, backups, Git sync, running at login and the security model are in
 [webapp-rs/README.md](webapp-rs/README.md); the full feature list is in
 [FEATURES.md](FEATURES.md).
@@ -131,8 +152,10 @@ existing `~/.teacher-aristotle/<topic>.json` courses once, on first start.
 | `tests/` | Tests for the skill's scoring script and tutor scenarios |
 | `webapp-rs/` | The web studio (Rust backend, embedded HTML/CSS/JS) |
 | `design-system/` | Design tokens and rules the web studio UI follows |
+| `install.sh` | Installer for the web studio and, optionally, the skill |
+| `Formula/` | Homebrew formula |
 | `site/` | The project page, published with GitHub Pages |
-| `.github/workflows/` | CI for the web studio and the Pages deploy |
+| `.github/workflows/` | CI for the web studio, releases and the Pages deploy |
 
 ## Contributing
 

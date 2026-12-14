@@ -23,6 +23,28 @@ The full list is in [../FEATURES.md](../FEATURES.md).
 - A C compiler is usually needed because SQLite is compiled from source (Xcode command line tools on macOS, `build-essential` or equivalent on Linux).
 - One AI provider, see below. The app starts without one, but the tutor and course generation will fail.
 
+## Install
+
+With Homebrew (builds from source; no separate Rust install needed):
+
+```bash
+brew tap bakhod1r/teacher-aristotle https://github.com/bakhod1r/teacher-aristotle
+brew install teacher-aristotle
+brew services start teacher-aristotle
+```
+
+`brew services` keeps the app running and starts it at login; its log is `$(brew --prefix)/var/log/teacher-aristotle-web.log`. Update with `brew upgrade teacher-aristotle && brew services restart teacher-aristotle`.
+
+With the install script:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bakhod1r/teacher-aristotle/main/install.sh | sh
+```
+
+It downloads the release binary for your platform (macOS or Linux, Apple silicon/arm64 or x86_64), checks it against the release's `SHA256SUMS` and installs it to `~/.local/bin/teacher-aristotle-web`. When there is no binary for the platform it builds from source with `cargo`. Options go after `sh -s --`: `--prefix DIR`, `--version v0.6.1`, `--from-source`, `--skill` (also install the agent skill), `--skill-only`, `--help`. Run the same command again to update.
+
+Use only one way of running it at login: `brew services`, or the LaunchAgent from `scripts/install-macos.sh` described below. Both use port 3847.
+
 ## Build and run
 
 ```bash

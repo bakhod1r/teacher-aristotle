@@ -1,0 +1,111 @@
+name: release
+
+# Pushing a tag like v0.6.1 builds the web studio for macOS and Linux, publishes a GitHub
+# release with the binaries and SHA256SUMS, and points the Homebrew formula at the new tag.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check that the tag matches the crate version
+        run: |
+          crate="$(sed -n 's/^version = "\(.*\)"$/\1/p' webapp-rs/Cargo.toml | head -n 1)"
+          if [ "v$crate" != "$TAG" ]; then
+            echo "Tag $TAG does not match webapp-rs/Cargo.toml version $crate" >&2
+            exit 1
+          fi
+      - name: Create a draft release
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes
+          fi
+
+  build:
+    needs: create
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        working-directory: webapp-rs
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+      - name: Package
+        run: |
+          asset="teacher-aristotle-web-${{ matrix.target }}.tar.gz"
+          mkdir dist
+          cp "webapp-rs/target/${{ matrix.target }}/release/teacher-aristotle-web" LICENSE.md dist/
+          tar -czf "$asset" -C dist teacher-aristotle-web LICENSE.md
+          echo "ASSET=$asset" >> "$GITHUB_ENV"
+      - name: Check that the binary runs
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          out="$(dist/teacher-aristotle-web --version)"
+          echo "$out"
+          [ "$out" = "teacher-aristotle-web ${TAG#v}" ]
+      - name: Upload to the release
+        run: gh release upload "$TAG" "$ASSET" --clobber
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - name: Write SHA256SUMS
+        run: |
+          mkdir assets
+          gh release download "$TAG" --dir assets --pattern '*.tar.gz'
+          (cd assets && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          [ "$(wc -l < assets/SHA256SUMS)" -eq 4 ]
+          gh release upload "$TAG" assets/SHA256SUMS --clobber
+      - name: Publish the release
+        run: gh release edit "$TAG" --draft=false --latest
+      - name: Point the Homebrew formula at the tag
+        run: |
+          url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz"
+          curl -fsSL --retry 3 -o source.tar.gz "$url"
+          sha="$(sha256sum source.tar.gz | cut -d' ' -f1)"
+          f=Formula/teacher-aristotle.rb
+          sed -i -E \
+            -e "s|^  url \".*\"$|  url \"$url\"|" \
+            -e "s|^  sha256 \".*\"$|  sha256 \"$sha\"|" "$f"
+          grep -q "$sha" "$f"
+          if git diff --quiet -- "$f"; then
+            echo "Formula already points at $TAG"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "Point the Homebrew formula at $TAG" -- "$f"
+          git push origin HEAD:main

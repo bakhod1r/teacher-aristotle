@@ -6,6 +6,11 @@ Added:
 - Git sync also writes pages meant for reading: `README.md` lists every course with progress,
   target, open gaps and last message, and `courses/<course>.md` holds the skill map, gaps,
   terms and the chat threads of that course. Restore still reads only the `.json` files.
+- `install.sh`: installs the release binary for the machine after checking its SHA-256, or
+  builds from source; `--skill` also installs the agent skill.
+- Homebrew formula with a `brew services` definition, in `Formula/`.
+- Release workflow: a `v*` tag builds macOS and Linux binaries (arm64 and x86_64), publishes
+  them with `SHA256SUMS` and updates the formula.
 
 ## 0.6.0 - 2026-12-14
 
