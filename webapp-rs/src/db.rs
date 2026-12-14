@@ -7,6 +7,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// Score events kept per course for undo.
+pub const MAX_SCORE_EVENTS: i64 = 50;
+
+/// Why `undo_last_grade` refused.
+#[derive(Debug)]
+pub enum UndoError {
+    CourseNotFound,
+    NothingToUndo,
+    Mismatch,
+    Stale,
+    Db(String),
+}
+
 pub const LADDER: [i64; 5] = [1, 3, 7, 14, 30];
 
 pub fn default_home() -> PathBuf {
@@ -24,6 +37,27 @@ pub fn default_db_path() -> PathBuf {
             return PathBuf::from(p);
         }
     default_home().join("aristotle.db")
+}
+
+/// Restricts the database file and its `-wal`/`-shm` siblings to the owner (unix only).
+/// Failures only log a warning.
+pub fn harden_db_files(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for sfx in ["", "-wal", "-shm"] {
+            let mut o = path.as_os_str().to_owned();
+            o.push(sfx);
+            let f = PathBuf::from(o);
+            if f.exists()
+                && let Err(e) = fs::set_permissions(&f, fs::Permissions::from_mode(0o600))
+            {
+                eprintln!("Warning: could not restrict permissions on {}: {e}", f.display());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 pub fn today_date() -> NaiveDate {
@@ -366,7 +400,17 @@ impl AristotleDB {
     pub fn open(db_path: Option<PathBuf>) -> Result<Self, String> {
         let path = db_path.unwrap_or_else(default_db_path);
         if let Some(parent) = path.parent() {
+            let created = !parent.as_os_str().is_empty() && !parent.exists();
             fs::create_dir_all(parent).map_err(|e| format!("Failed creating DB dir: {e}"))?;
+            #[cfg(unix)]
+            if created || parent == default_home() {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(e) = fs::set_permissions(parent, fs::Permissions::from_mode(0o700)) {
+                    eprintln!("Warning: could not restrict permissions on {}: {e}", parent.display());
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = created;
         }
         let conn = Connection::open(&path).map_err(|e| format!("Failed opening SQLite: {e}"))?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")
@@ -377,6 +421,7 @@ impl AristotleDB {
             conn: Mutex::new(conn),
         };
         db.init_schema()?;
+        harden_db_files(&db.db_path);
         Ok(db)
     }
 
@@ -467,6 +512,15 @@ impl AristotleDB {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
                 entry TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS score_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+                unit_id INTEGER NOT NULL,
+                message_id INTEGER,
+                snapshot TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
 
@@ -1317,6 +1371,13 @@ impl AristotleDB {
                 }
 
         if let Some(obj) = course_map.as_object_mut() {
+            let last_grade: Option<i64> = conn
+                .query_row("SELECT message_id FROM score_events WHERE course_id = ?1 ORDER BY id DESC LIMIT 1", params![cid], |r| r.get(0))
+                .optional()
+                .ok()
+                .flatten()
+                .flatten();
+            obj.insert("last_grade_message_id".into(), json!(last_grade));
             obj.insert("modules".into(), json!(modules));
             obj.insert("gaps".into(), json!(gaps));
             obj.insert("open_gap_count".into(), json!(open_gap_count));
@@ -1562,6 +1623,8 @@ impl AristotleDB {
                 conn.execute("UPDATE courses SET goal = ?1 WHERE id = ?2", params![g, cid]).map_err(db_err)?;
             }
             if let Some(mods) = &outline {
+                // Unit codes / ids may shift: old snapshots are no longer safe to restore.
+                conn.execute("DELETE FROM score_events WHERE course_id = ?1", params![cid]).map_err(db_err)?;
                 let col = |sql: &str| -> Result<HashMap<i64, String>, rusqlite::Error> {
                     let mut st = conn.prepare(sql)?;
                     let rows = st.query_map(params![cid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
@@ -1742,12 +1805,12 @@ impl AristotleDB {
         gap_text: Option<&str>,
         gap_id: Option<i64>,
     ) -> Result<Value, String> {
-        let (before, after, notes, mastered_before) = {
+        let (before, after, notes, mastered_before, event_id) = {
             let guard = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
             let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
             let conn: &Connection = &tx;
-            let cid: i64 = conn
-                .query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+            let (cid, focus_before): (i64, Option<String>) = conn
+                .query_row("SELECT id, focus_unit FROM courses WHERE slug = ?1", params![slug], |r| Ok((r.get(0)?, r.get(1)?)))
                 .map_err(|_| format!("Course not found: {slug}"))?;
             let (uid, before, mut interval, mut due, mut wrong_count, mut apply_ok, mut offfocus_ok, mut edge_ok, mut teach_ok): (
                 i64,
@@ -1779,6 +1842,14 @@ impl AristotleDB {
                     },
                 )
                 .map_err(|_| format!("Unit {unit_code} not found"))?;
+
+            let unit_before = json!({
+                "score": before, "interval_days": interval, "due_date": due, "wrong_count": wrong_count,
+                "apply_ok": apply_ok, "offfocus_ok": offfocus_ok, "edge_ok": edge_ok, "teach_ok": teach_ok,
+            });
+            let mut opened_gaps: Vec<i64> = Vec::new();
+            let mut modified_gaps: Vec<Value> = Vec::new();
+            let mut evidence_ids: Vec<i64> = Vec::new();
 
             let good = matches!(result, "correct" | "fast");
             let mut effective_kind = kind.to_string();
@@ -1861,21 +1932,23 @@ impl AristotleDB {
                             params![cid, unit_code, gtxt, t_iso],
                         )
                         .map_err(|e| e.to_string())?;
+                        opened_gaps.push(conn.last_insert_rowid());
                         notes.push(format!("gap #{} opened", conn.last_insert_rowid()));
                     }
                 }
             }
 
             if let Some(gid) = target_gap {
-                let hits_opt: Option<i64> = conn
+                let gap_opt: Option<(i64, String, Option<String>)> = conn
                     .query_row(
-                        "SELECT hits FROM gaps WHERE id = ?1 AND course_id = ?2 AND unit_code = ?3 AND status = 'open'",
+                        "SELECT hits, status, closed_at FROM gaps WHERE id = ?1 AND course_id = ?2 AND unit_code = ?3 AND status = 'open'",
                         params![gid, cid, unit_code],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()
                     .unwrap_or(None);
-                if let Some(hits) = hits_opt {
+                if let Some((hits, gstatus, gclosed)) = gap_opt {
+                    modified_gaps.push(json!({ "id": gid, "hits": hits, "status": gstatus, "closed_at": gclosed }));
                     if good {
                         let next_hits = hits + 1;
                         if next_hits >= 2 {
@@ -1963,17 +2036,41 @@ impl AristotleDB {
                 ],
             )
             .map_err(|e| e.to_string())?;
-            let _ = conn.execute(
-                "INSERT INTO evidence(course_id, entry, created_at) VALUES (?1, ?2, ?3)",
-                params![
-                    cid,
-                    format!("{t_iso} {unit_code} {before}->{after} ({effective_kind}, {result}): {note}"),
-                    now_iso(),
-                ],
-            );
+            if conn
+                .execute(
+                    "INSERT INTO evidence(course_id, entry, created_at) VALUES (?1, ?2, ?3)",
+                    params![
+                        cid,
+                        format!("{t_iso} {unit_code} {before}->{after} ({effective_kind}, {result}): {note}"),
+                        now_iso(),
+                    ],
+                )
+                .is_ok()
+            {
+                evidence_ids.push(conn.last_insert_rowid());
+            }
             let _ = conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![now_iso(), cid]);
+            let snapshot = json!({
+                "unit": unit_before,
+                "opened_gaps": opened_gaps,
+                "gaps": modified_gaps,
+                "evidence": evidence_ids,
+                "focus_unit": focus_before,
+            });
+            conn.execute(
+                "INSERT INTO score_events(course_id, unit_id, message_id, snapshot, created_at) VALUES (?1, ?2, NULL, ?3, ?4)",
+                params![cid, uid, snapshot.to_string(), now_iso()],
+            )
+            .map_err(|e| e.to_string())?;
+            let event_id = conn.last_insert_rowid();
+            conn.execute(
+                "DELETE FROM score_events WHERE course_id = ?1 AND id NOT IN
+                   (SELECT id FROM score_events WHERE course_id = ?1 ORDER BY id DESC LIMIT ?2)",
+                params![cid, MAX_SCORE_EVENTS],
+            )
+            .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
-            (before, after, notes, mastered_before)
+            (before, after, notes, mastered_before, event_id)
         };
 
         let course = self.get_course_detail(slug).ok_or_else(|| "Course not found".to_string())?;
@@ -1984,8 +2081,134 @@ impl AristotleDB {
             "delta": after - before,
             "notes": notes,
             "mastered_before": mastered_before,
+            "event_id": event_id,
             "course": course,
         }))
+    }
+
+    /// Links a score event to the assistant message that carries its grade.
+    pub fn set_event_message(&self, event_id: i64, message_id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute("UPDATE score_events SET message_id = ?1 WHERE id = ?2", params![message_id, event_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Takes back the most recent grade of the course (see `UndoError` for refusals).
+    pub fn undo_last_grade(&self, slug: &str, message_id: Option<i64>) -> Result<Value, UndoError> {
+        let db_err = |e: rusqlite::Error| UndoError::Db(e.to_string());
+        let undone = {
+            let guard = self.conn.lock().map_err(|_| UndoError::Db("DB lock poisoned".into()))?;
+            let tx = guard.unchecked_transaction().map_err(db_err)?;
+            let conn: &Connection = &tx;
+            let cid: i64 = conn
+                .query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+                .optional()
+                .map_err(db_err)?
+                .ok_or(UndoError::CourseNotFound)?;
+            let (eid, uid, ev_msg, snap_txt): (i64, i64, Option<i64>, String) = conn
+                .query_row(
+                    "SELECT id, unit_id, message_id, snapshot FROM score_events WHERE course_id = ?1 ORDER BY id DESC LIMIT 1",
+                    params![cid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(db_err)?
+                .ok_or(UndoError::NothingToUndo)?;
+            if let Some(m) = message_id
+                && ev_msg != Some(m)
+            {
+                return Err(UndoError::Mismatch);
+            }
+            let snap: Value = serde_json::from_str(&snap_txt).unwrap_or(Value::Null);
+            let unit = &snap["unit"];
+            let current: Option<(String, i64)> = conn
+                .query_row("SELECT unit_code, score FROM units WHERE id = ?1 AND course_id = ?2", params![uid, cid], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()
+                .map_err(db_err)?;
+            let Some((code, score_now)) = current.filter(|_| unit.is_object()) else {
+                conn.execute("DELETE FROM score_events WHERE id = ?1", params![eid]).map_err(db_err)?;
+                tx.commit().map_err(db_err)?;
+                return Err(UndoError::Stale);
+            };
+            let flag = |k: &str| i64::from(unit[k].as_bool().unwrap_or(false));
+            conn.execute(
+                r#"UPDATE units SET score = ?1, interval_days = ?2, due_date = ?3, wrong_count = ?4,
+                                    apply_ok = ?5, offfocus_ok = ?6, edge_ok = ?7, teach_ok = ?8
+                   WHERE id = ?9"#,
+                params![
+                    unit["score"].as_i64().unwrap_or(0),
+                    unit["interval_days"].as_i64(),
+                    unit["due_date"].as_str(),
+                    unit["wrong_count"].as_i64().unwrap_or(0),
+                    flag("apply_ok"),
+                    flag("offfocus_ok"),
+                    flag("edge_ok"),
+                    flag("teach_ok"),
+                    uid,
+                ],
+            )
+            .map_err(db_err)?;
+            for id in snap["opened_gaps"].as_array().into_iter().flatten().filter_map(Value::as_i64) {
+                conn.execute("DELETE FROM gaps WHERE id = ?1 AND course_id = ?2", params![id, cid]).map_err(db_err)?;
+            }
+            for g in snap["gaps"].as_array().into_iter().flatten() {
+                conn.execute(
+                    "UPDATE gaps SET hits = ?1, status = ?2, closed_at = ?3 WHERE id = ?4 AND course_id = ?5",
+                    params![
+                        g["hits"].as_i64().unwrap_or(0),
+                        g["status"].as_str().unwrap_or("open"),
+                        g["closed_at"].as_str(),
+                        g["id"].as_i64(),
+                        cid
+                    ],
+                )
+                .map_err(db_err)?;
+            }
+            for id in snap["evidence"].as_array().into_iter().flatten().filter_map(Value::as_i64) {
+                conn.execute("DELETE FROM evidence WHERE id = ?1 AND course_id = ?2", params![id, cid]).map_err(db_err)?;
+            }
+            if let Some(f) = snap["focus_unit"].as_str() {
+                let exists: bool = conn
+                    .query_row("SELECT 1 FROM units WHERE course_id = ?1 AND unit_code = ?2", params![cid, f], |_| Ok(()))
+                    .optional()
+                    .map_err(db_err)?
+                    .is_some();
+                if exists {
+                    conn.execute("UPDATE courses SET focus_unit = ?1 WHERE id = ?2", params![f, cid]).map_err(db_err)?;
+                }
+            }
+            conn.execute("DELETE FROM score_events WHERE id = ?1", params![eid]).map_err(db_err)?;
+            if let Some(mid) = ev_msg {
+                let meta_txt: Option<String> = conn
+                    .query_row("SELECT meta_json FROM messages WHERE id = ?1 AND course_id = ?2", params![mid, cid], |r| r.get(0))
+                    .optional()
+                    .map_err(db_err)?;
+                if let Some(txt) = meta_txt {
+                    let mut meta: Value = serde_json::from_str(&txt).unwrap_or_else(|_| json!({}));
+                    if let Some(o) = meta.as_object_mut() {
+                        if let Some(sc) = o.get_mut("score").and_then(Value::as_object_mut) {
+                            sc.insert("undone".into(), json!(true));
+                        }
+                        o.remove("advance");
+                        conn.execute("UPDATE messages SET meta_json = ?1 WHERE id = ?2", params![meta.to_string(), mid])
+                            .map_err(db_err)?;
+                    }
+                }
+            }
+            conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![now_iso(), cid]).map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            json!({
+                "unit": code,
+                "score_before_undo": score_now,
+                "score_after_undo": unit["score"].as_i64().unwrap_or(0),
+                "message_id": ev_msg,
+            })
+        };
+        let course = self.get_course_detail(slug).ok_or(UndoError::CourseNotFound)?;
+        Ok(json!({ "undone": undone, "course": course }))
     }
 
     /// After an answer on `unit_code`: when it is the focus unit and just became mastered
@@ -3343,5 +3566,157 @@ mod tests {
         assert_eq!(c["modules"][0]["units"][1]["unit_code"], "1.2");
         assert_eq!(c["focus_unit"], "1.1");
         assert_eq!(draft(&db), 0);
+    }
+
+    // ---------- undo ----------
+
+    fn unit_row(db: &AristotleDB, slug: &str, code: &str) -> (i64, Option<i64>, Option<String>, i64, i64, i64, i64, i64) {
+        db.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT score, interval_days, due_date, wrong_count, apply_ok, offfocus_ok, edge_ok, teach_ok FROM units
+                 WHERE unit_code = ?2 AND course_id = (SELECT id FROM courses WHERE slug = ?1)",
+                params![slug, code],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            )
+            .unwrap()
+    }
+    fn event_count(db: &AristotleDB) -> i64 {
+        db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM score_events", [], |r| r.get(0)).unwrap()
+    }
+    fn evidence_count(db: &AristotleDB) -> i64 {
+        db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM evidence", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn undo_restores_score_flags_and_due() {
+        let db = temp_db();
+        let slug = one_unit_course(&db, 50);
+        let before = unit_row(&db, &slug, "1.1");
+        let ev0 = evidence_count(&db);
+        db.record_answer(&slug, "1.1", "fast", "review", "", None, None).unwrap();
+        let mid = unit_row(&db, &slug, "1.1");
+        assert_ne!(before, mid);
+        let r = db.undo_last_grade(&slug, None).unwrap();
+        assert_eq!(unit_row(&db, &slug, "1.1"), before);
+        assert_eq!(r["undone"]["unit"], "1.1");
+        assert_eq!(r["undone"]["score_before_undo"], mid.0);
+        assert_eq!(r["undone"]["score_after_undo"], 50);
+        assert!(r["undone"]["message_id"].is_null());
+        assert_eq!(evidence_count(&db), ev0);
+        assert_eq!(event_count(&db), 0);
+        assert!(matches!(db.undo_last_grade(&slug, None), Err(UndoError::NothingToUndo)));
+    }
+
+    #[test]
+    fn undo_removes_gap_opened_by_wrong() {
+        let db = temp_db();
+        let slug = one_unit_course(&db, 50);
+        let r = db.record_answer(&slug, "1.1", "wrong", "check", "n", Some("g1"), None).unwrap();
+        assert_eq!(r["course"]["open_gap_count"], 1);
+        db.undo_last_grade(&slug, None).unwrap();
+        assert_eq!(gap_codes(&db, &slug).len(), 0);
+        assert_eq!(unit_row(&db, &slug, "1.1").3, 0);
+    }
+
+    #[test]
+    fn undo_reopens_gap_closed_by_answer() {
+        let db = temp_db();
+        let slug = one_unit_course(&db, 50);
+        db.record_answer(&slug, "1.1", "wrong", "check", "", Some("g1"), None).unwrap();
+        db.record_answer(&slug, "1.1", "correct", "check", "", None, None).unwrap();
+        db.record_answer(&slug, "1.1", "correct", "check", "", None, None).unwrap();
+        let d = db.get_course_detail(&slug).unwrap();
+        assert_eq!(d["open_gap_count"], 0);
+        db.undo_last_grade(&slug, None).unwrap();
+        let (hits, status, closed): (i64, String, Option<String>) = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT hits, status, closed_at FROM gaps", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_eq!((hits, status.as_str(), closed), (1, "open", None));
+        // Second undo walks back one more event.
+        db.undo_last_grade(&slug, None).unwrap();
+        let hits: i64 = db.conn.lock().unwrap().query_row("SELECT hits FROM gaps", [], |r| r.get(0)).unwrap();
+        assert_eq!(hits, 0);
+        assert_eq!(event_count(&db), 1);
+    }
+
+    #[test]
+    fn undo_after_advance_restores_focus() {
+        let db = temp_db();
+        let slug = adv_course(&db, &[("A", &[75, 20])]);
+        let focus0 = db.get_course_detail(&slug).unwrap()["focus_unit"].clone();
+        let adv = answer_adv(&db, &slug, focus0.as_str().unwrap());
+        let moved = db.get_course_detail(&slug).unwrap()["focus_unit"].clone();
+        assert!(adv.is_some());
+        assert_ne!(moved, focus0);
+        let r = db.undo_last_grade(&slug, None).unwrap();
+        assert_eq!(r["course"]["focus_unit"], focus0);
+    }
+
+    #[test]
+    fn undo_message_mismatch_changes_nothing() {
+        let db = temp_db();
+        let slug = one_unit_course(&db, 50);
+        let r = db.record_answer(&slug, "1.1", "correct", "check", "", None, None).unwrap();
+        let m = db.add_message(&slug, "assistant", "x", "", "", &json!({"score": {"unit": "1.1"}, "advance": {"to": "1.2"}})).unwrap();
+        db.set_event_message(r["event_id"].as_i64().unwrap(), m["id"].as_i64().unwrap()).unwrap();
+        let snap = unit_row(&db, &slug, "1.1");
+        assert!(matches!(db.undo_last_grade(&slug, Some(999)), Err(UndoError::Mismatch)));
+        assert_eq!(unit_row(&db, &slug, "1.1"), snap);
+        assert_eq!(event_count(&db), 1);
+        assert_eq!(db.get_course_detail(&slug).unwrap()["last_grade_message_id"], m["id"]);
+        let u = db.undo_last_grade(&slug, m["id"].as_i64()).unwrap();
+        assert_eq!(u["undone"]["message_id"], m["id"]);
+        let meta: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT meta_json FROM messages WHERE id = ?1", params![m["id"].as_i64()], |r| r.get(0))
+            .unwrap();
+        let meta: Value = serde_json::from_str(&meta).unwrap();
+        assert_eq!(meta["score"]["undone"], true);
+        assert!(meta.get("advance").is_none());
+        assert!(db.get_course_detail(&slug).unwrap()["last_grade_message_id"].is_null());
+    }
+
+    #[test]
+    fn undo_events_pruned_to_50() {
+        let db = temp_db();
+        let slug = one_unit_course(&db, 10);
+        for _ in 0..55 {
+            db.record_answer(&slug, "1.1", "tell", "check", "", None, None).unwrap();
+        }
+        assert_eq!(event_count(&db), 50);
+    }
+
+    #[test]
+    fn edit_course_clears_events() {
+        let db = temp_db();
+        let (slug, d) = edit_course_fixture(&db);
+        db.record_answer(&slug, "1.1", "correct", "check", "", None, None).unwrap();
+        assert_eq!(event_count(&db), 1);
+        db.edit_course(&slug, &json!({ "topic": "T2" })).unwrap();
+        assert_eq!(event_count(&db), 1);
+        let (m1, m2, u1, u2, u3) = ids(&d);
+        let body = json!({ "modules": [
+            { "id": m2, "name": "B", "units": [{ "id": u3, "name": "B-u0" }] },
+            { "id": m1, "name": "A", "units": [{ "id": u1, "name": "A-u0" }, { "id": u2, "name": "A-u1" }] },
+        ]});
+        db.edit_course(&slug, &body).unwrap();
+        assert_eq!(event_count(&db), 0);
+        assert!(db.get_course_detail(&slug).unwrap()["last_grade_message_id"].is_null());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn db_file_is_private_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let db = temp_db();
+        let mode = fs::metadata(&db.db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

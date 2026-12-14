@@ -194,6 +194,13 @@ pub fn create_from_conn(src: &Connection, dir: &Path, kind: &str, protect: Optio
     cleanup(&partial);
     let name = published.ok_or_else(|| "no free backup file name".to_string())?;
     let final_path = dir.join(&name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = fs::set_permissions(&final_path, fs::Permissions::from_mode(0o600)) {
+            eprintln!("Warning: could not restrict permissions on {}: {e}", final_path.display());
+        }
+    }
     prune(dir, protect.or(Some(&name)));
     let size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
     info_json(&name, size).ok_or_else(|| "internal: bad backup name".to_string())
@@ -306,6 +313,7 @@ pub fn export_all(db: &AristotleDB) -> Result<Value, String> {
                 o.insert("terms".into(), json!(sub("terms", "id")));
                 o.insert("evidence".into(), json!(sub("evidence", "id")));
                 o.insert("messages".into(), json!(sub("messages", "id")));
+                o.insert("score_events".into(), json!(sub("score_events", "id")));
             }
         }
         let prefs_raw: Option<String> = c.query_row("SELECT value FROM settings WHERE key = 'ui_prefs'", [], |r| r.get(0)).ok();

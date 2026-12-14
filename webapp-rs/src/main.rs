@@ -8,7 +8,7 @@ use crate::ai::{
     generate_course_outline, generate_goal_roadmap, generate_unit_names,
     get_providers_status, is_valid_provider, parse_aristotle_update, refresh_gemini_models,
 };
-use crate::db::{AristotleDB, DraftError, EditError, MODULE_HAS_UNITS, ModuleSeed, OutlineError, today_iso};
+use crate::db::{AristotleDB, DraftError, EditError, MODULE_HAS_UNITS, ModuleSeed, OutlineError, UndoError, today_iso};
 use axum::{
     Json, Router,
     extract::{Path as AxumPath, Query, Request, State},
@@ -434,6 +434,7 @@ async fn api_score(
             let mastered_before = res["mastered_before"].as_bool().unwrap_or(true);
             if let Some(o) = res.as_object_mut() {
                 o.remove("mastered_before");
+                o.remove("event_id");
             }
             if let Ok(Some(adv)) = st.db.advance_focus(&slug, unit_code, mastered_before) {
                 res["advance"] = adv;
@@ -444,6 +445,22 @@ async fn api_score(
             Json(res).into_response()
         }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_undo_grade(
+    State(st): State<SharedState>,
+    AxumPath(slug): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let message_id = serde_json::from_slice::<Value>(&body).ok().and_then(|b| b.get("message_id").and_then(Value::as_i64));
+    match st.db.undo_last_grade(&slug, message_id) {
+        Ok(v) => Json(v).into_response(),
+        Err(UndoError::CourseNotFound) => err_resp(StatusCode::NOT_FOUND, "Course not found"),
+        Err(UndoError::NothingToUndo) => err_resp(StatusCode::NOT_FOUND, "Nothing to undo"),
+        Err(UndoError::Mismatch) => err_resp(StatusCode::CONFLICT, "Only the most recent grade can be undone"),
+        Err(UndoError::Stale) => err_resp(StatusCode::CONFLICT, "This grade can no longer be undone"),
+        Err(UndoError::Db(m)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, m),
     }
 }
 
@@ -512,6 +529,7 @@ async fn api_chat(
 
     let (clean_reply, update_opt) = parse_aristotle_update(&raw_reply);
     let mut applied = json!({});
+    let mut event_id: Option<i64> = None;
 
     if let Some(upd) = update_opt {
         let unit_code = upd
@@ -531,6 +549,7 @@ async fn api_chat(
                     "delta": sr["delta"],
                     "notes": sr["notes"],
                 });
+                event_id = sr["event_id"].as_i64();
                 let mastered_before = sr["mastered_before"].as_bool().unwrap_or(true);
                 if let Ok(Some(adv)) = st.db.advance_focus(&slug, uc, mastered_before) {
                     applied["advance"] = adv;
@@ -558,6 +577,9 @@ async fn api_chat(
         Ok(m) => m,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    if let (Some(eid), Some(mid)) = (event_id, assistant_msg["id"].as_i64()) {
+        let _ = st.db.set_event_message(eid, mid);
+    }
     let updated_course = st.db.get_course_detail(&slug).unwrap_or(course);
     Json(json!({
         "user_message": user_msg,
@@ -1239,6 +1261,7 @@ async fn main() {
         .route("/api/courses/{slug}/focus", post(api_set_focus))
         .route("/api/courses/{slug}/split", post(api_split_module))
         .route("/api/courses/{slug}/score", post(api_score))
+        .route("/api/courses/{slug}/undo-grade", post(api_undo_grade))
         .route("/api/courses/{slug}/terms", post(api_add_term))
         .route("/api/courses/{slug}/chat", post(api_chat).delete(api_clear_chat))
         .route("/api/courses/{slug}/diagnostic/start", post(api_diag_start))

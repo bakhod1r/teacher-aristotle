@@ -178,6 +178,7 @@ const state = {
   obBusy: false,
   outlineBusy: new Set(), // course slugs whose outline is being generated right now
   splitBusy: new Set(), // "slug:moduleNo" whose units are being generated right now
+  undoBusy: new Set(), // course slugs with an undo-grade request in flight
   sysLines: new Map(), // slug -> [{ after, text }] client-only chat lines (not saved by the server)
   masteredUnits: new Set(), // "slug:unitCode" just mastered in this session
   doneModules: new Set(), // "slug:moduleNo" just completed in this session
@@ -1593,6 +1594,8 @@ function renderBreadcrumb(c) {
   el.classList.remove("hidden");
 }
 
+const UNDO_SVG = `<svg class="ico-undo" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg>`;
+
 function renderChatMessages() {
   const c = state.currentCourse;
   const container = $("chat-messages");
@@ -1650,11 +1653,14 @@ function renderChatMessages() {
       try {
         metaObj = JSON.parse(m.meta_json || "{}");
       } catch {}
-      const scoreBadge = metaObj.score
-        ? `<div class="score-pill ${metaObj.score.delta < 0 ? "neg" : ""}">
-             ${escapeHtml(metaObj.score.unit)}: ${metaObj.score.before}% &rarr; ${metaObj.score.after}%
-             ${metaObj.score.notes?.length ? ` (${escapeHtml(metaObj.score.notes.join("; "))})` : ""}
-           </div>`
+      const sc = metaObj.score;
+      const undone = Boolean(sc?.undone);
+      const canUndo = Boolean(sc) && !undone && m.id != null && m.id === c.last_grade_message_id && !state.chatPending.has(c.slug);
+      const undoBusy = state.undoBusy.has(c.slug);
+      const scoreBadge = sc
+        ? `<div class="score-row"><div class="score-pill ${undone ? "undone" : sc.delta < 0 ? "neg" : ""}"${undone ? ` title="This grade was taken back"` : ""}>
+             <span class="score-text">${escapeHtml(sc.unit)}: ${sc.before}% &rarr; ${sc.after}%${sc.notes?.length ? ` (${escapeHtml(sc.notes.join("; "))})` : ""}</span>${undone ? `<span class="score-undone-label">Grade undone</span>` : ""}
+           </div>${canUndo ? `<button class="btn btn-ghost btn-sm btn-undo" type="button" data-undo-grade="${m.id}" aria-label="Undo this grade for unit ${escapeHtml(sc.unit)}"${undoBusy ? " disabled" : ""}>${UNDO_SVG}<span>Undo</span></button>` : ""}</div>`
         : "";
       const provLabel = m.provider ? `${m.provider}${m.model ? " · " + m.model : ""}` : "Teacher Aristotle";
       return `
@@ -1662,7 +1668,7 @@ function renderChatMessages() {
           <div class="msg-meta"><span>Teacher Aristotle</span><span>${escapeHtml(provLabel)}</span></div>
           <div class="msg-body">${renderMarkdown(m.content)}</div>
           ${scoreBadge}
-        </div>${advanceLines(advanceOf(metaObj)).map(systemLineHtml).join("")}${tail}`;
+        </div>${undone ? "" : advanceLines(advanceOf(metaObj)).map(systemLineHtml).join("")}${tail}`;
     })
     .join("");
 
@@ -2130,6 +2136,55 @@ async function sendChatMessage(text) {
   } finally {
     state.chatPending.delete(slug);
     setChatBusy(chatBusyHere());
+  }
+}
+
+async function undoGrade(messageId) {
+  const cur = state.currentCourse;
+  if (!cur || !messageId || state.undoBusy.has(cur.slug) || state.chatPending.has(cur.slug)) return;
+  const slug = cur.slug;
+  const msgs = cur.messages || [];
+  const pos = msgs.findIndex((m) => m.id === messageId) + 1;
+  state.undoBusy.add(slug);
+  renderChatMessages();
+  try {
+    const res = await api(`/api/courses/${encodeURIComponent(slug)}/undo-grade`, {
+      method: "POST",
+      body: JSON.stringify({ message_id: messageId }),
+    });
+    state.undoBusy.delete(slug);
+    const u = res.undone || {};
+    const unit = String(u.unit || "");
+    if (pos) {
+      const list = (state.sysLines.get(slug) || []).filter((l) => l.after !== pos);
+      state.sysLines.set(slug, list);
+    }
+    if (unit) {
+      state.masteredUnits.delete(`${slug}:${unit}`);
+      state.doneModules.delete(`${slug}:${unit.split(".")[0]}`);
+    }
+    if (state.currentCourse?.slug === slug) {
+      state.currentCourse = res.course;
+      renderCourseStudio();
+    }
+    loadDashboard().catch(() => {});
+    showToast(`Grade undone — unit ${unit} back to ${u.score_after_undo}%`);
+  } catch (err) {
+    state.undoBusy.delete(slug);
+    showToast(err.message, true);
+    if (err.status === 404 || err.status === 409) {
+      try {
+        const fresh = await api(`/api/courses/${encodeURIComponent(slug)}`);
+        if (state.currentCourse?.slug === slug) {
+          state.currentCourse = fresh;
+          renderCourseStudio();
+        }
+      } catch {}
+    } else if (state.currentCourse?.slug === slug) {
+      renderChatMessages();
+    }
+  } finally {
+    state.undoBusy.delete(slug);
   }
 }
 
@@ -4022,6 +4077,13 @@ function bindEvents() {
       e.stopPropagation();
       closeMobileSidebar();
       openCreateModal(addChildBtn.dataset.addChild);
+      return;
+    }
+    const undoBtn = e.target.closest("[data-undo-grade]");
+    if (undoBtn) {
+      e.stopPropagation();
+      undoBtn.disabled = true;
+      undoGrade(Number(undoBtn.dataset.undoGrade));
       return;
     }
     const checkBtn = e.target.closest("[data-check-level]");

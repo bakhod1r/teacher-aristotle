@@ -2322,6 +2322,43 @@ html[data-rbold="1"] .term-card .term-def {
   color: var(--color-success-text);
 }
 
+.score-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.score-row .score-pill {
+  margin-top: 0;
+}
+
+.score-pill.undone {
+  background: var(--color-muted);
+  color: var(--color-muted-foreground);
+}
+
+.score-pill.undone .score-text {
+  text-decoration: line-through;
+}
+
+.score-undone-label {
+  font-family: var(--font-sans, inherit);
+  font-weight: 500;
+}
+
+.btn-undo {
+  gap: 6px;
+}
+
+@media (max-width: 768px) {
+  .btn-undo {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
 .score-pill.neg {
   background: var(--color-destructive-soft);
   color: var(--color-destructive);
