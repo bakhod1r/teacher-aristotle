@@ -1,5 +1,7 @@
 # Teacher Aristotle
 
+Project page: https://bakhod1r.github.io/teacher-aristotle/
+
 An agent skill that turns an LLM into a personal tutor. It teaches a topic of
 your choice by divide and conquer: the topic is split into modules and small
 units, and each unit gets a short concept followed by questions. Every answer is
