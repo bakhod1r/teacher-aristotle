@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Teacher Aristotle: a tutor that keeps score</title>
-<meta name="description" content="An AI tutor that splits a topic into small units, scores every answer, works on your gaps and brings units back for review. Use it as an agent skill or as a local web studio.">
+<meta name="description" content="An AI tutor that splits a topic into small units, scores every answer by fixed rules, stays on your gaps and brings units back for review. Runs on your machine, as a web studio or an agent skill.">
 <meta property="og:title" content="Teacher Aristotle">
-<meta property="og:description" content="An AI tutor that scores every answer, works on your gaps and reviews on real dates.">
+<meta property="og:description" content="An AI tutor that scores every answer, stays on your gaps and reviews on real dates. Runs on your machine.">
 <meta property="og:image" content="https://bakhod1r.github.io/teacher-aristotle/assets/studio.png">
 <meta property="og:type" content="website">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%236D28D9'/%3E%3Cpath d='M16 9 6 14l10 5 10-5-10-5Zm-6 8.5V21c2 1.7 4 2.5 6 2.5s4-.8 6-2.5v-3.5' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
@@ -120,14 +120,47 @@
   .facts dt { font-weight: 700; margin-bottom: 4px; }
   .facts dd { margin: 0; color: var(--text-soft); font-size: 15.5px; }
 
+  .quick { max-width: 730px; margin: 28px auto 0; text-align: left; }
+  .quick p { color: var(--text-soft); font-size: 14.5px; text-align: center; margin: 10px 0 0; }
+
+  .talk { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 28px; align-items: start; }
+  .chat { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; display: grid; gap: 12px; box-shadow: var(--shadow); }
+  .msg { border-radius: 12px; padding: 12px 14px; font-size: 15.5px; }
+  .msg.you { background: var(--primary); color: var(--on-primary); justify-self: end; max-width: 88%; }
+  .msg.tutor { background: var(--muted); }
+  .msg h3 { margin: 12px 0 4px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); }
+  .msg h3:first-child { margin-top: 0; }
+  .msg p { margin: 0; }
+  .msg code { background: transparent; padding: 0; }
+  .delta { display: inline-block; margin-top: 8px; font-family: var(--mono); font-size: 13.5px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); }
+  .notes { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; }
+  .notes li { padding-left: 16px; border-left: 3px solid var(--primary); }
+  .notes strong { display: block; }
+  .notes span { color: var(--text-soft); font-size: 15.5px; }
+
+  .tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; align-items: start; }
+  .tablebox { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+  table { width: 100%; border-collapse: collapse; font-size: 15.5px; }
+  caption { text-align: left; font-weight: 700; padding: 16px 18px 10px; }
+  th, td { text-align: left; padding: 10px 18px; border-top: 1px solid var(--border); vertical-align: top; }
+  .grid.two { grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); }
+  th { white-space: nowrap; font-size: 12.5px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--text-soft); font-weight: 700; }
+  td.num { font-family: var(--mono); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  td { color: var(--text-soft); }
+  td:first-child { color: var(--text); }
+
   footer { margin-top: 72px; padding: 28px 0 44px; border-top: 1px solid var(--border); color: var(--text-soft); font-size: 14.5px; }
   footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; }
 
   @media (max-width: 560px) {
     body { font-size: 16px; }
+    header.top { flex-wrap: wrap; row-gap: 4px; }
+    .brand { white-space: nowrap; }
     nav.links { gap: 14px; }
     .hero { padding-top: 24px; }
     section { padding-top: 48px; }
+    .talk { grid-template-columns: 1fr; }
+    th, td, caption { padding-left: 14px; padding-right: 14px; }
   }
   @media (prefers-reduced-motion: reduce) {
     html { scroll-behavior: auto; }
@@ -145,7 +178,8 @@
       Teacher Aristotle
     </a>
     <nav class="links" aria-label="Sections">
-      <a href="#how">How it works</a>
+      <a href="#session">A session</a>
+      <a href="#scoring">Scoring</a>
       <a href="#install">Install</a>
       <a href="https://github.com/bakhod1r/teacher-aristotle">GitHub</a>
     </nav>
@@ -156,10 +190,16 @@
   <div class="wrap">
     <div class="hero">
       <h1>A tutor that keeps score</h1>
-      <p class="lead">Teacher Aristotle splits a topic into small units, asks a question after every short concept, scores each answer, and keeps working on what you got wrong until it sticks. Progress is saved, and units come back for review on real dates.</p>
+      <p class="lead">A chatbot explains well, then forgets what you got wrong. Teacher Aristotle splits a topic into small units, asks a question after every short concept, scores each answer by fixed rules, and stays on your mistakes until you get them right twice.</p>
       <div class="cta">
         <a class="btn btn-primary" href="#install">Install</a>
         <a class="btn btn-ghost" href="https://github.com/bakhod1r/teacher-aristotle">View on GitHub</a>
+      </div>
+      <div class="quick">
+        <pre><code>brew tap bakhod1r/teacher-aristotle https://github.com/bakhod1r/teacher-aristotle
+brew install teacher-aristotle
+brew services start teacher-aristotle</code></pre>
+        <p>Runs on your own machine, on macOS and Linux. Free and open source.</p>
       </div>
       <figure class="shot">
         <picture>
@@ -171,54 +211,60 @@
     </div>
   </div>
 
-  <section id="how">
+  <section id="session">
     <div class="wrap">
-      <h2>How a course runs</h2>
-      <p class="sub">The same loop in every session, whether you use the agent skill or the web studio.</p>
-      <ol class="steps">
-        <li><strong>The topic is divided.</strong><span>A few modules, each split into one-idea units. In the web studio a five-question level check comes first, so the outline skips what you already know.</span></li>
-        <li><strong>Short concept, then a question.</strong><span>A few sentences and an example, followed by one question about the unit in focus.</span></li>
-        <li><strong>Every answer is scored.</strong><span>Correct adds 10, fast and correct adds 20, a hint adds 5, wrong takes 10 away. Scores are capped until you have applied the idea, handled an edge case and explained it back.</span></li>
-        <li><strong>Gaps are worked on.</strong><span>A wrong or incomplete answer opens a gap. It closes after two correct answers in a row, and a unit with an open gap does not count as mastered.</span></li>
-        <li><strong>Review on real dates.</strong><span>A unit returns after 1, 3, 7, 14 and 30 days. A failed review lowers the score and restarts the ladder.</span></li>
-      </ol>
+      <h2>What a session looks like</h2>
+      <p class="sub">Every reply has the same three parts, so you always know where you stand.</p>
+      <div class="talk">
+        <div class="chat" role="group" aria-label="Example exchange with the tutor">
+          <div class="msg you"><p>LEFT JOIN returns only the rows that match in both tables.</p></div>
+          <div class="msg tutor">
+            <h3>Answer</h3>
+            <p>Wrong: that describes INNER JOIN. LEFT JOIN keeps every row of the left table; where the right table has no match, its columns are NULL.</p>
+            <span class="delta">Unit 1.2: 30 → 20 · gap opened</span>
+            <h3>Concept</h3>
+            <p><code>customers LEFT JOIN orders</code> returns every customer. One with no orders still appears once, with NULL in the order columns.</p>
+            <h3>Question</h3>
+            <p>There are 5 customers. Three have one order each, two have none. How many rows does the join return?</p>
+          </div>
+        </div>
+        <ul class="notes">
+          <li><strong>A map, not a scroll of chat.</strong><span>The topic becomes a few modules of one-idea units. Each unit has a score from 0 to 100.</span></li>
+          <li><strong>Your mistakes are written down.</strong><span>A wrong answer opens a gap. The tutor returns to it with new questions until you answer correctly twice in a row.</span></li>
+          <li><strong>Review happens on real dates.</strong><span>A unit you passed comes back after 1, 3, 7, 14 and 30 days. Fail a review and the ladder starts again.</span></li>
+          <li><strong>It answers in your language.</strong><span>Write in English, Uzbek, Russian or any other language and the tutor follows.</span></li>
+        </ul>
+      </div>
     </div>
   </section>
 
-  <section>
+  <section id="scoring">
     <div class="wrap">
-      <h2>What you get</h2>
-      <p class="sub">Fixed rules for scores, so the numbers mean the same thing every time.</p>
-      <div class="grid">
-        <div class="card">
-          <div class="ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/></svg></div>
-          <h3>A score per unit</h3>
-          <p>0 to 100 for every unit, rolled up to modules, courses and parent courses.</p>
+      <h2>Scores you cannot talk your way into</h2>
+      <p class="sub">The arithmetic is done by code, not by the model, and the high end is locked behind harder kinds of answer.</p>
+      <div class="tables">
+        <div class="tablebox">
+          <table>
+            <caption>Each answer moves the unit's score</caption>
+            <thead><tr><th scope="col">Your answer</th><th scope="col">Change</th></tr></thead>
+            <tbody>
+              <tr><td>Correct, no hint</td><td class="num">+10</td></tr>
+              <tr><td>Correct on the first hard question of a unit you half know</td><td class="num">+20</td></tr>
+              <tr><td>Correct after a hint</td><td class="num">+5</td></tr>
+              <tr><td>Wrong, or "I don't know"</td><td class="num">−10, gap opens</td></tr>
+            </tbody>
+          </table>
         </div>
-        <div class="card">
-          <div class="ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></div>
-          <h3>Spaced review</h3>
-          <p>Due units are listed every day. You do not have to remember what to repeat.</p>
-        </div>
-        <div class="card">
-          <div class="ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg></div>
-          <h3>A list of your gaps</h3>
-          <p>Each one says what was missing in your answer, in plain words.</p>
-        </div>
-        <div class="card">
-          <div class="ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H8l-4 4V5Z"/></svg></div>
-          <h3>Your language</h3>
-          <p>The tutor replies in the language you write in. Course titles follow the topic you typed.</p>
-        </div>
-        <div class="card">
-          <div class="ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/></svg></div>
-          <h3>Your model</h3>
-          <p>Gemini API, Claude API or the Claude CLI. The web studio lets you pick a model per task.</p>
-        </div>
-        <div class="card">
-          <div class="ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 6v6c0 4.5 3.2 7.7 8 9 4.8-1.3 8-4.5 8-9V6l-8-3Z"/></svg></div>
-          <h3>Your data stays local</h3>
-          <p>Progress lives in files or one SQLite database on your machine, with backups and an export.</p>
+        <div class="tablebox">
+          <table>
+            <caption>A score is held until you show more than recall</caption>
+            <thead><tr><th scope="col">To pass</th><th scope="col">You must</th></tr></thead>
+            <tbody>
+              <tr><td class="num">59</td><td>Apply the idea to a new case, with no hint</td></tr>
+              <tr><td class="num">79</td><td>Have no open gap, and answer correctly on another day or when the unit was not in focus</td></tr>
+              <tr><td class="num">94</td><td>Handle an edge case and explain the idea as if to a beginner</td></tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </div>
@@ -226,25 +272,29 @@
 
   <section id="install">
     <div class="wrap">
-      <h2>Two ways to use it</h2>
+      <h2>Two ways to run it</h2>
       <p class="sub">Both follow the same teaching rules. They keep separate progress.</p>
       <div class="ways">
         <div class="way">
-          <span class="tag">In your terminal</span>
-          <h3>Agent skill</h3>
-          <p>A <code>SKILL.md</code> for Claude Code and other agents that read skills. Needs Python 3 for its state script.</p>
-          <pre><code>git clone https://github.com/bakhod1r/teacher-aristotle
-cp -R teacher-aristotle/teacher-aristotle ~/.claude/skills/</code></pre>
-          <p style="margin-top:14px">Then say <code>teach me SQL joins</code>. Trigger phrases are included for English, Uzbek and Russian.</p>
-        </div>
-        <div class="way">
           <span class="tag">In your browser</span>
           <h3>Web studio</h3>
-          <p>A local app in one Rust binary; runs on <code>127.0.0.1</code> only by default. Install with Homebrew on macOS or Linux:</p>
+          <p>One Rust binary with the interface and the database built in. Pick it if you want to see your progress and study in a window of its own.</p>
           <pre><code>brew tap bakhod1r/teacher-aristotle https://github.com/bakhod1r/teacher-aristotle
 brew install teacher-aristotle
 brew services start teacher-aristotle</code></pre>
-          <p style="margin-top:14px">Open <code>teacher-aristotle.localhost</code>; after the first visit, typing <code>teacher-aristotle</code> in the address bar brings it back. Without Homebrew, the <a href="https://github.com/bakhod1r/teacher-aristotle/blob/main/install.sh">install script</a> downloads a checked binary, and the <a href="https://github.com/bakhod1r/teacher-aristotle/blob/main/webapp-rs/README.md">web studio README</a> covers building from source.</p>
+          <p style="margin-top:14px">Open <code>teacher-aristotle.localhost</code>, choose an AI provider in Settings, and create a course. Later, typing <code>teacher-aristotle</code> in the address bar brings it back.</p>
+          <p>No Homebrew? This downloads the binary for your machine and checks its SHA-256:</p>
+          <pre><code>curl -fsSL https://raw.githubusercontent.com/bakhod1r/teacher-aristotle/main/install.sh | sh</code></pre>
+          <p style="margin:14px 0 0">The <a href="https://github.com/bakhod1r/teacher-aristotle/blob/main/webapp-rs/README.md">web studio guide</a> covers providers, backups, Git sync and building from source.</p>
+        </div>
+        <div class="way">
+          <span class="tag">In your terminal</span>
+          <h3>Agent skill</h3>
+          <p>A <code>SKILL.md</code> for Claude Code and other agents that read skills. Pick it if you already live in a coding agent. It needs Python 3 for its state script.</p>
+          <pre><code>git clone https://github.com/bakhod1r/teacher-aristotle
+cp -R teacher-aristotle/teacher-aristotle ~/.claude/skills/</code></pre>
+          <p style="margin-top:14px">Then say <code>teach me SQL joins</code>. Say <code>show progress</code> for the skill map, <code>cheat sheet</code> for a one-page summary, or <code>enough for today</code> to save and get your next review date.</p>
+          <p style="margin:0">In a plain chatbot, paste the body of <a href="https://github.com/bakhod1r/teacher-aristotle/blob/main/teacher-aristotle/SKILL.md">SKILL.md</a> as the first message.</p>
         </div>
       </div>
     </div>
@@ -253,7 +303,7 @@ brew services start teacher-aristotle</code></pre>
   <section>
     <div class="wrap">
       <h2>The web studio</h2>
-      <p class="sub">Courses can nest, so a broad goal becomes a parent course with sub-courses.</p>
+      <p class="sub">A dashboard for what is due today, and a study view with one conversation per unit. Courses can nest, so a broad goal becomes a parent course with sub-courses.</p>
       <div class="shots">
         <figure>
           <img src="assets/dashboard.png" width="1440" height="900" loading="lazy" alt="The dashboard: overall mastery, active courses, reviews due, open gaps, a focus timer and a habit tracker.">
@@ -270,18 +320,20 @@ brew services start teacher-aristotle</code></pre>
         <div><dt>Editable outline</dt><dd>Rename, reorder, add and delete modules and units. Scores stay with their units.</dd></div>
         <div><dt>Undo a grade</dt><dd>If the model graded an answer wrongly, take the last grade back.</dd></div>
         <div><dt>Backups</dt><dd>Daily, and before migrations and restores. Restore from Settings.</dd></div>
-        <div><dt>Git sync</dt><dd>Push a JSON copy to your own private repository every hour. API keys are never included.</dd></div>
+        <div><dt>Git sync</dt><dd>Push a readable copy to your own private repository every hour. API keys are never included.</dd></div>
       </dl>
     </div>
   </section>
 
   <section>
     <div class="wrap">
-      <h2>Limits worth knowing</h2>
-      <div class="grid">
-        <div class="card"><h3>One learner, one machine</h3><p>The web studio has no accounts. Do not expose it to a network you do not trust.</p></div>
-        <div class="card"><h3>The model grades</h3><p>Scores follow fixed rules, but whether an answer was right is the model's call. It can be wrong, which is why a grade can be undone.</p></div>
-        <div class="card"><h3>Build it yourself</h3><p>There are no prebuilt binaries yet. The web studio is built from source.</p></div>
+      <h2>Your data, and the limits</h2>
+      <p class="sub">What stays on your machine, what leaves it, and what this project does not do.</p>
+      <div class="grid two">
+        <div class="card"><h3>It stays local</h3><p>Progress lives in one SQLite file, or one JSON file per topic for the skill, under <code>~/.teacher-aristotle</code>. No account, no telemetry.</p></div>
+        <div class="card"><h3>What leaves</h3><p>Each tutor request goes to the AI provider you chose, with the course outline, your scores and the recent messages of the current unit.</p></div>
+        <div class="card"><h3>The model grades</h3><p>The score rules are fixed, but whether an answer was right is the model's call. It can be wrong, so the web studio lets you undo the last grade.</p></div>
+        <div class="card"><h3>One learner, one machine</h3><p>The web studio has no login and listens on your own machine only. macOS and Linux; Windows is not tested.</p></div>
       </div>
     </div>
   </section>

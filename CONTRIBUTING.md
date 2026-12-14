@@ -77,9 +77,9 @@ and database and drives the HTTP API end to end. It needs no AI provider.
   edit, or the browser keeps showing the old UI.
 - The UI is plain HTML, CSS and JavaScript: no framework, no bundler, no
   dependency loaded from the network. Please keep it that way.
-- Colours, spacing and type come from `design-system/teacher-aristotle/`. Use
-  the existing CSS variables instead of new raw values, and check a UI change in
-  a light theme, a dark theme and at a width of about 390px.
+- Colours, spacing and type are CSS variables at the top of
+  `static/styles.css`. Use them instead of new raw values, and check a UI change
+  in a light theme, a dark theme and at a width of about 390px.
 - A schema change goes into `init_schema` in `src/db.rs` as a migration that is
   safe to run again on a database that already has it, with a test.
 - A change to scoring, caps, gaps or review dates needs a unit test in
@@ -122,8 +122,7 @@ script commands exist, so a renamed or removed command must change in both.
   For the skill, say which scenarios you ran.
 - Add a screenshot for a visible UI change.
 - Update the documentation the change affects: `README.md`,
-  `webapp-rs/README.md`, `FEATURES.md`, and `CHANGELOG.md` for anything a user
-  would notice.
+  `webapp-rs/README.md`, and `CHANGELOG.md` for anything a user would notice.
 - Write code, comments, commit messages and documentation in English.
 - Commit messages: a short imperative summary line ("Add restore from Git"),
   then a body if the reason is not obvious.

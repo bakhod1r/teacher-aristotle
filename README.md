@@ -1,88 +1,174 @@
 # Teacher Aristotle
 
+**An AI tutor that keeps score.** It splits a topic into small units, asks a
+question after every short concept, scores each answer by fixed rules, and
+stays on what you got wrong until you get it right twice.
+
 [![webapp-rs](https://github.com/bakhod1r/teacher-aristotle/actions/workflows/webapp-rs.yml/badge.svg)](https://github.com/bakhod1r/teacher-aristotle/actions/workflows/webapp-rs.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE.md)
 
-Project page: https://bakhod1r.github.io/teacher-aristotle/
+[Project page](https://bakhod1r.github.io/teacher-aristotle/) ·
+[Web studio guide](webapp-rs/README.md) ·
+[Changelog](CHANGELOG.md) ·
+[Contributing](CONTRIBUTING.md)
 
-A personal tutor that keeps score. It comes in two forms that share the same
-teaching method:
+![The web studio: tutor chat for one unit on the left, the course skill map with a score for every unit on the right](site/assets/studio.png)
 
-- **Agent skill** ([teacher-aristotle/](teacher-aristotle/)): a `SKILL.md` and a
-  small state script. The tutor runs inside Claude Code or another agent, in
-  your terminal.
-- **Web studio** ([webapp-rs/](webapp-rs/)): a local Rust app with a browser
-  UI, a skill map, one chat thread per unit, backups and Git sync. See
-  [Web studio](#web-studio).
+## Why
 
-Either one teaches a topic of
-your choice by divide and conquer: the topic is split into modules and small
-units, and each unit gets a short concept followed by questions. Every answer is
-scored, wrong answers open gaps that are worked on before moving ahead, and
-units come back for review on set dates.
+Ask a chatbot to teach you something and it explains well, then forgets what
+you got wrong, never checks you again, and tells you that you are doing great.
+Teacher Aristotle adds the parts a good tutor has and a chat does not:
 
-## What it does
+- **A map.** The topic becomes 3-7 modules of one-idea units, each with a score
+  from 0 to 100.
+- **A record of your mistakes.** A wrong answer opens a gap. The tutor comes
+  back to it with new questions until you answer correctly twice in a row.
+- **A calendar.** A unit you passed returns after 1, 3, 7, 14 and 30 days. Fail
+  a review and the ladder starts again.
+- **Scores you cannot talk your way into.** The arithmetic is done by code, not
+  by the model, and high scores are locked behind harder kinds of answer.
 
-- **Divides the topic.** 3-7 modules, each split into 3-6 one-idea units when
-  you reach it. A unit you keep failing is split again.
-- **Scores every answer.** Each unit has a score from 0 to 100: +10 for a
-  correct answer, part credit for a partly correct one, -10 for a wrong one,
-  -20 for a failed review.
-- **Works on gaps.** A wrong or incomplete answer is recorded as a gap. The
-  tutor gives the full answer, then stays on the point with new questions until
-  you answer correctly twice in a row.
-- **Remembers your progress.** Scores, evidence, gaps, and terms are saved to
-  `~/.teacher-aristotle/<topic>.json` by a small script that also does the
-  arithmetic, so a course continues across sessions and the numbers are never
-  guessed.
-- **Keeps replies readable.** Each reply is split into Answer, Concept, and
-  Question. New terms are explained in plain words and then reused.
-- **Moves at your speed.** A unit you already half know opens with one hard
-  question; technical modules include a hands-on lab.
-- **Reviews on real dates.** Each unit comes back after 1, 3, 7, 14, then 30
-  days. A failed review lowers the score and restarts the ladder.
-- **Scores the same way every time.** Score changes, limits, and the progress
-  percentages have fixed rules.
-- **Checks its own facts.** The tutor verifies uncertain points against code,
-  documentation, or search before marking an answer, and lists its sources.
-- **Fits your time and temper.** You set the time for a session and a tone
-  (`strict`, `balanced`, `gentle`). The tutor watches the clock, and you can
-  stop at any point and pick up later.
-- **Makes you explain.** Each unit ends with you explaining it in your own
-  words; the tutor also keeps a profile of your habits and shapes questions to
-  them.
-- **Leaves you something to keep.** A one-page cheat sheet, Anki flashcards,
-  and an optional daily reminder when a review is due.
-- **Teaches from your material.** Give it a file or a chapter and the course
-  follows that source.
-- **Prepares for interviews.** If that is your goal, the course ends with a
-  mock interview question.
-- **Teaches in your language.** It follows the language you write in. Trigger
-  phrases are included for English, Uzbek, and Russian.
+## What a session looks like
 
-## Install the agent skill
+Every reply has the same three parts, so you always know where you stand:
 
-Claude Code:
+```text
+You:  LEFT JOIN returns only the rows that match in both tables.
+
+## Answer
+Wrong: that describes INNER JOIN. LEFT JOIN keeps every row of the left
+table; where the right table has no match, its columns are NULL.
+Gap opened: "LEFT JOIN keeps unmatched left rows".   1.2: 30 -> 20
+
+## Concept
+`customers LEFT JOIN orders` returns every customer. A customer with no
+orders still appears once, with NULL in the order columns.
+
+## Question
+There are 5 customers. Three have one order each, two have none.
+How many rows does `customers LEFT JOIN orders` return?
+```
+
+The tutor answers in the language you write in.
+
+## Two ways to run it
+
+Both follow the same teaching rules. They keep separate progress.
+
+| | Web studio | Agent skill |
+|---|---|---|
+| Where | Your browser, served from your own machine | Your terminal, inside Claude Code or another agent |
+| What it is | One Rust binary with the UI and SQLite built in | A `SKILL.md` and a small Python state script |
+| The tutor | Gemini API, Claude API or the Claude CLI; your choice per task | The agent you already use |
+| You see | Skill map, one chat per unit, dashboard, review list | Replies in the chat, a text skill map on request |
+| Extras | Level check, backups, Git sync, focus timer, habits, themes | Cheat sheet, flashcards, learner profile, daily reminder |
+| Pick it if | You want to see progress and study in a dedicated window | You already live in a coding agent |
+
+## Quick start: web studio
+
+Homebrew, on macOS or Linux:
+
+```bash
+brew tap bakhod1r/teacher-aristotle https://github.com/bakhod1r/teacher-aristotle
+brew install teacher-aristotle
+brew services start teacher-aristotle
+```
+
+Open **http://teacher-aristotle.localhost**. After the first visit, typing
+`teacher-aristotle` in the address bar is enough.
+
+Without Homebrew, the install script downloads the binary for your machine,
+checks its SHA-256 and puts it in `~/.local/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bakhod1r/teacher-aristotle/main/install.sh | sh
+teacher-aristotle-web --open
+```
+
+Or build it yourself with Rust 1.88 or newer:
+
+```bash
+git clone https://github.com/bakhod1r/teacher-aristotle
+cd teacher-aristotle/webapp-rs
+cargo build --release
+./target/release/teacher-aristotle-web --open
+```
+
+Then, in the app:
+
+1. Open **Settings → AI & Models** and choose a provider. The Claude CLI needs
+   no key if `claude` is already signed in on this machine; Gemini and the
+   Claude API need a key.
+2. Press **New**, type a topic, and answer the five-question level check. The
+   outline is built for your level, so it skips what you already know.
+3. Answer the tutor's first question.
+
+The [web studio guide](webapp-rs/README.md) covers providers, command-line
+flags, backups, Git sync, running at login and the security model.
+
+## Quick start: agent skill
 
 ```bash
 git clone https://github.com/bakhod1r/teacher-aristotle
 cp -R teacher-aristotle/teacher-aristotle ~/.claude/skills/
 ```
 
-The skill needs Python 3 for its state script; without a shell it falls back to
-a state block in chat.
+Then say `teach me SQL joins`, `menga Python o'rgat` or `научи меня git`.
 
-Then say "teach me SQL joins", "menga Python o'rgat", or "научи меня git".
+- The skill needs Python 3 for its state script, which saves progress to
+  `~/.teacher-aristotle/<topic>.json` and does the score arithmetic.
+- **Other agents** that read `SKILL.md`: copy the `teacher-aristotle/` directory
+  into the agent's skills folder.
+- **A plain chatbot:** paste the body of
+  [teacher-aristotle/SKILL.md](teacher-aristotle/SKILL.md) into the chat or a
+  system prompt. With no file tools, the tutor prints a state block at the end
+  of a session; paste it back after `resume from:` to continue.
 
-Other agents that support the `SKILL.md` format: copy the `teacher-aristotle/`
-directory into the agent's skills folder.
+The install script can also do this for you: add `| sh -s -- --skill-only`.
 
-Plain chatbot: paste the body of
-[teacher-aristotle/SKILL.md](teacher-aristotle/SKILL.md) into the chat or a
-system prompt. Without file tools the tutor prints a state block at the end of
-each session; paste it back with "resume from:" to continue.
+## How scoring works
 
-## Commands
+| Your answer | Score change |
+|---|---|
+| Correct, no hint | +10 |
+| Correct on the first hard question of a unit you half know | +20 |
+| Correct after a hint | +5 |
+| Partly correct | Part of +10, and a gap opens |
+| Wrong, or "I don't know" | -10, and a gap opens |
+| Wrong on a scheduled review (skill) | -20, and a gap opens |
+
+A score is also held below a limit until you have shown more than recall:
+
+| To pass | You must |
+|---|---|
+| 59 | Apply the idea to a new case, with no hint |
+| 79 | Have no open gap, and answer correctly on another day or when the unit was not in focus |
+| 94 | Handle an edge case and explain the idea as if to a beginner |
+
+So 95-100 means you can teach it, 80-94 that you work independently, 60-79 that
+you can do it with help. The full rules are in
+[teacher-aristotle/SKILL.md](teacher-aristotle/SKILL.md).
+
+## What else the tutor does
+
+- **Teaches from your material.** Give the skill a file or a chapter and the
+  course follows that source.
+- **Checks its own facts.** The skill verifies uncertain points against code,
+  documentation or search before it marks an answer, and lists its sources.
+- **Moves at your speed.** A unit you half know opens with one hard question
+  instead of the full lesson. A unit you keep failing is split into smaller
+  ones.
+- **Fits your time and temper.** Set a session length and a tone: `strict`,
+  `balanced` or `gentle`. Stop at any point and pick up later.
+- **Makes you explain.** A unit ends with you explaining it in your own words.
+- **Leaves you something to keep.** A one-page cheat sheet and Anki flashcards.
+- **Prepares for interviews.** With that goal, the course ends with a mock
+  interview question.
+
+### Skill commands
+
+Say these at any point in a session.
 
 | Say | Effect |
 |-----|--------|
@@ -100,52 +186,29 @@ each session; paste it back with "resume from:" to continue.
 | `save state` | Write the state file, or print it |
 | `resume from:` + block | Continue from a saved block |
 
-## Web studio
+## Your data
 
-![The web studio: skill map on the left, tutor chat on the right](site/assets/studio.png)
+- **It stays on your machine.** The web studio keeps everything in one SQLite
+  file under `~/.teacher-aristotle/`; the skill keeps one JSON file per topic
+  in the same directory. There is no account and no telemetry.
+- **What leaves it.** Each tutor request goes to the AI provider you chose, with
+  the course outline, your scores and the recent messages of the current unit.
+  Nothing else is sent anywhere unless you turn on Git sync.
+- **Backups.** The web studio takes a verified backup every day, and before a
+  migration or a restore. Git sync, if you enable it, pushes a readable copy to a private
+  repository of your own every hour and refuses a public GitHub repository. API keys are
+  never part of a backup export or a sync.
 
-The same method as a local web app: one Rust binary that serves a browser UI on
-`127.0.0.1` and keeps everything in one SQLite file on your machine. The tutor
-is an AI provider you choose (Gemini API, the Claude CLI, or the Claude API).
+## Limits
 
-Homebrew (macOS and Linux; builds from source, Homebrew brings its own Rust):
-
-```bash
-brew tap bakhod1r/teacher-aristotle https://github.com/bakhod1r/teacher-aristotle
-brew install teacher-aristotle
-brew services start teacher-aristotle   # run now and at login
-```
-
-Install script (downloads the release binary for your machine and checks its
-SHA-256; builds from source when there is no binary for your platform):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/bakhod1r/teacher-aristotle/main/install.sh | sh
-teacher-aristotle-web
-```
-
-The script installs to `~/.local/bin`. Add `| sh -s -- --skill` to install the
-agent skill as well, or `--help` to see every option.
-
-From source (Rust 1.88 or newer):
-
-```bash
-git clone https://github.com/bakhod1r/teacher-aristotle
-cd teacher-aristotle/webapp-rs
-cargo build --release
-./target/release/teacher-aristotle-web
-```
-
-Then open http://teacher-aristotle.localhost:3847. Started with `--short-url`
-(the Homebrew service does this) the address needs no port:
-http://teacher-aristotle.localhost. After the first visit, typing
-`teacher-aristotle` in the address bar is enough for the browser to complete it.
-Providers, backups, Git sync, running at login and the security model are in
-[webapp-rs/README.md](webapp-rs/README.md); the full feature list is in
-[FEATURES.md](FEATURES.md).
-
-The skill and the web studio keep separate state. The web studio imports
-existing `~/.teacher-aristotle/<topic>.json` courses once, on first start.
+- **One learner, one machine.** The web studio has no login. It listens on your
+  own machine only; do not expose it to a network you do not trust.
+- **The model decides whether an answer was right.** The score rules are fixed,
+  but the judgement is the model's and it can be wrong. The web studio lets you
+  undo the last grade.
+- **macOS and Linux.** Windows is not tested.
+- **The skill and the web studio do not share progress.** The web studio imports
+  the skill's course files when it starts; after that the two go their own way.
 
 ## Repository layout
 
@@ -153,8 +216,7 @@ existing `~/.teacher-aristotle/<topic>.json` courses once, on first start.
 |------|------------|
 | `teacher-aristotle/` | The agent skill: `SKILL.md` and `scripts/state.py` |
 | `tests/` | Tests for the skill's scoring script and tutor scenarios |
-| `webapp-rs/` | The web studio (Rust backend, embedded HTML/CSS/JS) |
-| `design-system/` | Design tokens and rules the web studio UI follows |
+| `webapp-rs/` | The web studio: Rust backend, embedded HTML, CSS and JavaScript |
 | `install.sh` | Installer for the web studio and, optionally, the skill |
 | `Formula/` | Homebrew formula |
 | `site/` | The project page, published with GitHub Pages |
@@ -163,8 +225,8 @@ existing `~/.teacher-aristotle/<topic>.json` courses once, on first start.
 ## Contributing
 
 Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says
-how to set up, which checks to run for each part of the repository, and what a
-pull request should contain.
+how to set up, which checks to run for each part, and what a pull request
+should contain.
 
 ## Origin and license
 

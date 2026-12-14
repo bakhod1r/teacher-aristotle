@@ -14,8 +14,6 @@ Features:
 - Placement check, edit-course dialog, themes and reading modes.
 - Backups, restore and JSON export from Settings -> Data.
 
-The full list is in [../FEATURES.md](../FEATURES.md).
-
 ## Requirements
 
 - macOS or Linux.
