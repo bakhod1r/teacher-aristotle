@@ -1,22 +1,47 @@
 # Teacher Aristotle
 
 An agent skill that turns an LLM into a personal tutor. It teaches a topic of
-your choice with the Socratic method: a diagnostic, a skill map with levels 0-5,
-one question at a time, spaced review, and a final assessment.
+your choice by divide and conquer: the topic is split into modules and small
+units, and each unit gets a short concept followed by questions. Every answer is
+scored, wrong answers open gaps that are worked on before moving ahead, and
+units come back for review on set dates.
 
 ## What it does
 
-- **Remembers your progress.** The skill map, the evidence for each level, and
-  your misconceptions are saved to `~/.teacher-aristotle/<topic>.md`, so a course
-  continues across sessions and survives long conversations.
-- **Reviews on real dates.** Each subskill comes back after 1, 3, 7, 14, then 30
-  days. A failed review lowers the level and restarts the ladder.
-- **Scores the same way every time.** Each level has a stated evidence
-  requirement, and the progress percentage has a fixed formula.
+- **Divides the topic.** 3-7 modules, each split into 3-6 one-idea units when
+  you reach it. A unit you keep failing is split again.
+- **Scores every answer.** Each unit has a score from 0 to 100: +10 for a
+  correct answer, part credit for a partly correct one, -10 for a wrong one,
+  -20 for a failed review.
+- **Works on gaps.** A wrong or incomplete answer is recorded as a gap. The
+  tutor gives the full answer, then stays on the point with new questions until
+  you answer correctly twice in a row.
+- **Remembers your progress.** Scores, evidence, gaps, and terms are saved to
+  `~/.teacher-aristotle/<topic>.json` by a small script that also does the
+  arithmetic, so a course continues across sessions and the numbers are never
+  guessed.
+- **Keeps replies readable.** Each reply is split into Answer, Concept, and
+  Question. New terms are explained in plain words and then reused.
+- **Moves at your speed.** A unit you already half know opens with one hard
+  question; technical modules include a hands-on lab.
+- **Reviews on real dates.** Each unit comes back after 1, 3, 7, 14, then 30
+  days. A failed review lowers the score and restarts the ladder.
+- **Scores the same way every time.** Score changes, limits, and the progress
+  percentages have fixed rules.
 - **Checks its own facts.** The tutor verifies uncertain points against code,
   documentation, or search before marking an answer, and lists its sources.
 - **Fits your time and temper.** You set the time for a session and a tone
-  (`strict`, `balanced`, `gentle`). You can stop at any point and pick up later.
+  (`strict`, `balanced`, `gentle`). The tutor watches the clock, and you can
+  stop at any point and pick up later.
+- **Makes you explain.** Each unit ends with you explaining it in your own
+  words; the tutor also keeps a profile of your habits and shapes questions to
+  them.
+- **Leaves you something to keep.** A one-page cheat sheet, Anki flashcards,
+  and an optional daily reminder when a review is due.
+- **Teaches from your material.** Give it a file or a chapter and the course
+  follows that source.
+- **Prepares for interviews.** If that is your goal, the course ends with a
+  mock interview question.
 - **Teaches in your language.** It follows the language you write in. Trigger
   phrases are included for English, Uzbek, and Russian.
 
@@ -28,6 +53,9 @@ Claude Code:
 git clone https://github.com/bakhod1r/teacher-aristotle
 cp -R teacher-aristotle/teacher-aristotle ~/.claude/skills/
 ```
+
+The skill needs Python 3 for its state script; without a shell it falls back to
+a state block in chat.
 
 Then say "teach me SQL joins", "menga Python o'rgat", or "научи меня git".
 
@@ -44,17 +72,27 @@ each session; paste it back with "resume from:" to continue.
 | Say | Effect |
 |-----|--------|
 | `show progress` | Show the skill map |
+| `summary` | Map, what you have learned, strong and weak points |
 | `harder` / `easier` | Change difficulty |
 | `strict` / `balanced` / `gentle` | Change tone |
-| `just tell me` | Get a direct answer to the current question |
+| `just tell me` | Get the answer to the current question (-5) |
+| `skip` | Leave the current unit for later |
+| `test out` | Try to pass the next module with one hard question |
+| `cheat sheet` | Write or update the one-page summary |
+| `cards` | Export flashcards as CSV |
+| `my profile` | Show the habits the tutor has recorded |
 | `enough for today` | Save, show the map, and give the next review date |
 | `save state` | Write the state file, or print it |
 | `resume from:` + block | Continue from a saved block |
 
 ## Testing a change
 
-There is no automated test suite. [tests/scenarios.md](tests/scenarios.md) lists
-the behaviours to check by hand after editing the skill.
+`python3 tests/test_state.py` checks the scoring script.
+`python3 tests/run_scenarios.py` installs nothing: it drives the installed skill
+through real `claude -p` sessions in a temporary state directory and checks the
+results (it uses your Claude account and takes a few minutes).
+[tests/scenarios.md](tests/scenarios.md) lists the tutor behaviours to check by
+hand after editing the skill.
 
 ## Contributing
 

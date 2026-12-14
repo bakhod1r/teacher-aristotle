@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.4.0 - 2026-12-14
+
+Added:
+- Teach-back step at the end of each unit.
+- Learner profile shared by all courses (`state.py profile`).
+- Module test-out: one hard question puts a half-known module at 70.
+- One lab per technical module is now required.
+- Cheat sheet file, flashcard export (`state.py cards`), and an optional daily
+  reminder (`state.py due --notify`).
+- Teaching from the user's own material.
+- Question log, so reviews and gap questions do not repeat a case.
+- `tests/run_scenarios.py`: drives real sessions and checks the results.
+
+Changed:
+- A question may carry data but not the method; the rule is now explicit.
+- Score limits are explained once and shown on the map as `held: ...`.
+- 100 now needs a teach-back as well as an edge case.
+
+## 0.3.0 - 2026-12-14
+
+Added:
+- `scripts/state.py`: keeps the course in a JSON file and does the scoring,
+  limits, gaps, review dates, map, and session clock. Unit tests in
+  `tests/test_state.py`.
+- Reply layout: every teaching reply is split into Answer, Concept, and
+  Question under headings.
+- Partial credit for answers with several numbered parts.
+- Fast path: a unit that starts at 50 or more opens with one hard question
+  worth +20.
+- One hands-on lab per module for technical topics.
+- ASCII diagrams for ideas that have a shape.
+- A two-line recap at the end of each unit, and a `summary` command.
+- Term warm-up at the start of a returning session.
+- Time budget: half-time notice and a stop at 5 minutes left.
+- Interview mode for the final assessment.
+- Teaching text is written in full sentences whatever style is in force.
+- Teacher persona: a top teacher of the chosen field who explains each idea
+  through an everyday example first.
+- Questions are set in the field's own situations and shaped to the user's
+  goal; everyday settings are kept for concepts.
+
+Changed:
+- The state file is now `<topic-slug>.json`, written only by the script.
+
+## 0.2.0 - 2026-12-14
+
+Changed:
+- Teaching is now divide and conquer: topic, modules, units. Each unit gets a
+  short concept, then a check question and an apply question.
+- Every unit has a score from 0 to 100 that changes on each answer. A wrong
+  answer lowers it by 10 and opens a gap; levels 0-5 are read from the score.
+- The diagnostic asks one question per module and sets a fixed starting score.
+- A review counts as failed on the first wrong answer.
+- Sources lists only what was actually opened or run.
+
+Added:
+- Gap work: after a wrong or incomplete answer the tutor gives the full answer,
+  then asks on the same point from another angle until two correct answers in
+  a row; no new unit and no score above 79 while a gap is open.
+- Module questions and a final assessment that combine units.
+- Working examples are saved in the state file.
+- The closing summary always names a day to come back.
+- A course never turns into a lecture, even with little time.
+- Every term is explained in plain words on first use and kept in a Terms list.
+
 ## 0.1.0 - 2026-12-14
 
 First release. Forked from the `socratic-tutor` skill in
