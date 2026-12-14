@@ -6,7 +6,7 @@ class TeacherAristotle < Formula
   desc "Local mastery-learning studio with an AI tutor that keeps score"
   homepage "https://bakhod1r.github.io/teacher-aristotle/"
   url "https://github.com/bakhod1r/teacher-aristotle/archive/refs/tags/v0.6.1.tar.gz"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 "22d7771e9098cfe56aad035d9cee8beca94731a68bada2104c5cfa560787e6db"
   license "MIT"
   head "https://github.com/bakhod1r/teacher-aristotle.git", branch: "main"
 
