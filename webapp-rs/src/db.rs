@@ -809,6 +809,54 @@ impl AristotleDB {
             .ok_or_else(|| "Failed to load created course".to_string())
     }
 
+    /// Topics of the direct children of a course.
+    pub fn child_topics(&self, parent_id: i64) -> Vec<String> {
+        let Ok(conn) = self.conn.lock() else { return vec![] };
+        let Ok(mut stmt) = conn.prepare("SELECT topic FROM courses WHERE parent_id = ?1") else { return vec![] };
+        stmt.query_map(params![parent_id], |r| r.get::<_, String>(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Applies placement scores `(module_no, score)` in one transaction: sets `diag_score`, caps existing
+    /// unit scores at 59 (placement cannot prove application) and records one evidence row per module.
+    pub fn apply_placement(&self, slug: &str, scores: &[(i64, i64)]) -> Result<(), String> {
+        let guard = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
+        let conn: &Connection = &tx;
+        let cid: i64 = conn
+            .query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+            .map_err(|_| format!("Course not found: {slug}"))?;
+        let ts = now_iso();
+        for &(no, raw) in scores {
+            let score = raw.clamp(0, 100);
+            let mid: i64 = conn
+                .query_row("SELECT id FROM modules WHERE course_id = ?1 AND no = ?2", params![cid, no], |r| r.get(0))
+                .map_err(|_| format!("Module {no} not found"))?;
+            conn.execute("UPDATE modules SET diag_score = ?1 WHERE id = ?2", params![score, mid])
+                .map_err(|e| e.to_string())?;
+            conn.execute("UPDATE units SET score = ?1 WHERE module_id = ?2", params![score.min(59), mid])
+                .map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO evidence(course_id, entry, created_at) VALUES (?1, ?2, ?3)",
+                params![cid, format!("{} module {no} placement: {score}", today_iso()), ts],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![ts, cid])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    fn export_evidence_for_test(&self, slug: &str) -> Vec<String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT e.entry FROM evidence e JOIN courses c ON c.id = e.course_id WHERE c.slug = ?1")
+            .unwrap();
+        stmt.query_map(params![slug], |r| r.get::<_, String>(0)).unwrap().flatten().collect()
+    }
+
     pub fn delete_course(&self, slug: &str) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let n = conn
@@ -2183,5 +2231,42 @@ mod tests {
         drop(db);
         // reopening is a no-op
         AristotleDB::open(Some(p)).unwrap();
+    }
+
+    #[test]
+    fn test_apply_placement_and_subcourses() {
+        let db = temp_db();
+        let mods = vec![
+            ModuleSeed { name: "M1".into(), diag: Some(10), units: vec![UnitSeed { name: "U1".into(), score: Some(95) }, UnitSeed { name: "U2".into(), score: Some(20) }] },
+            ModuleSeed { name: "M2".into(), diag: None, units: vec![] },
+        ];
+        let c = db.create_course_in("Root", "English", "", "Cat", 80, "balanced", 45, None, None, &mods).unwrap();
+        let slug = c["slug"].as_str().unwrap();
+        db.apply_placement(slug, &[(1, 120), (2, 35)]).unwrap();
+        let d = db.get_course_detail(slug).unwrap();
+        let m = d["modules"].as_array().unwrap();
+        assert_eq!(m[0]["diag_score"], 100);
+        assert_eq!(m[1]["diag_score"], 35);
+        assert_eq!(m[0]["units"][0]["score"], 59);
+        assert_eq!(m[0]["units"][1]["score"], 59);
+        let ev = db.export_evidence_for_test(slug);
+        assert!(ev.iter().any(|e| e.ends_with("module 1 placement: 100")));
+        assert!(ev.iter().any(|e| e.ends_with("module 2 placement: 35")));
+        assert!(db.apply_placement(slug, &[(9, 1)]).is_err());
+        assert!(db.apply_placement("nope", &[(1, 1)]).is_err());
+
+        // sub-courses under the parent, second run skips duplicates
+        let pid = c["id"].as_i64().unwrap();
+        for run in 0..2 {
+            let existing = db.child_topics(pid);
+            if !crate::ai::topic_exists(&existing, " FIX m2 ") {
+                db.create_course_in("Fix M2", "English", "Close the gap: x", "Cat", 80, "balanced", 45, None, Some(pid), &crate::ai::fallback_course_modules("M2")).unwrap();
+            } else {
+                assert_eq!(run, 1);
+            }
+        }
+        assert_eq!(db.child_topics(pid), vec!["Fix M2".to_string()]);
+        let d = db.get_course_detail(slug).unwrap();
+        assert_eq!(d["children"].as_array().unwrap().len(), 1);
     }
 }

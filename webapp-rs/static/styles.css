@@ -801,160 +801,10 @@ body.focus-mode .app-header {
   padding: 2px 0;
 }
 
-.sidebar-cat-group {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.sidebar-cat-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
-  border-radius: 8px;
-  background: transparent;
-  border: none;
-  width: 100%;
-  text-align: left;
-  color: var(--color-muted-foreground);
-  font-size: 12px;
-  font-weight: 700;
-  transition: background-color var(--transition), color var(--transition);
-}
-
-.sidebar-cat-head:hover {
-  background: var(--color-muted);
-  color: var(--color-foreground);
-}
-
-.sidebar-cat-chevron {
-  transition: transform 200ms ease;
-  flex-shrink: 0;
-}
-
-.sidebar-cat-group.collapsed .sidebar-cat-chevron {
-  transform: rotate(-90deg);
-}
-
-.sidebar-cat-group.collapsed .sidebar-cat-children {
-  display: none;
-}
-
-.sidebar-cat-title {
-  flex: 1;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.sidebar-cat-pct {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--color-primary);
-}
-
-.sidebar-cat-add {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  border: none;
-  background: transparent;
-  color: var(--color-muted-foreground);
-  display: grid;
-  place-items: center;
-  padding: 0;
-  flex-shrink: 0;
-}
-
-.sidebar-cat-add:hover {
-  background: var(--color-primary-soft);
-  color: var(--color-primary);
-}
-
-.sidebar-cat-children {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding-left: 10px;
-  margin-left: 8px;
-  border-left: 1.5px solid var(--color-border-subtle);
-}
-
-/* Dashboard Category Filter & Sections */
-.category-filter-bar {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-bottom: 16px;
-}
-
-.cat-filter-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 13px;
-  border-radius: var(--radius-full);
-  border: 1px solid var(--color-border);
-  background: var(--color-card);
-  color: var(--color-muted-foreground);
-  font-size: 13px;
-  font-weight: 600;
-  transition: background-color var(--transition), border-color var(--transition), color var(--transition);
-}
-
-.cat-filter-pill:hover {
-  background: var(--color-muted);
-  color: var(--color-foreground);
-}
-
-.cat-filter-pill.active {
-  background: var(--color-primary);
-  border-color: var(--color-primary);
-  color: var(--color-on-primary);
-}
-
 .courses-by-cat {
   display: flex;
   flex-direction: column;
   gap: 24px;
-}
-
-.cat-section {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.cat-section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 10px 14px;
-  border-radius: var(--radius-md);
-  background: var(--color-card);
-  border: 1px solid var(--color-border-subtle);
-}
-
-.cat-section-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.cat-section-title {
-  font-family: var(--font-heading);
-  font-size: 16px;
-  font-weight: 700;
-}
-
-.cat-section-right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
 }
 
 .sidebar-course-item {
@@ -3210,10 +3060,6 @@ body.focus-mode .studio-resizer {
   border-left: 1.5px solid var(--color-border-subtle);
 }
 
-.sidebar-cat-children {
-  min-width: 0;
-}
-
 /* Dashboard sub-course list / Studio sub-course block */
 .subcourse-list,
 .subcourse-block {
@@ -3343,4 +3189,82 @@ body.focus-mode .studio-resizer {
   .subcourse-row {
     min-height: 44px;
   }
+}
+
+/* ---------- Placement check (diagnostic) ---------- */
+
+.dg-subtitle {
+  margin: 2px 0 0;
+  font-size: 13px;
+  color: var(--color-muted-foreground);
+  overflow-wrap: anywhere;
+}
+.dg-text { margin: 0; font-size: 14px; line-height: 1.55; color: var(--color-foreground); }
+.dg-qhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 12px 0 8px;
+  flex-wrap: wrap;
+}
+.dg-count { font-size: 12.5px; font-weight: 600; color: var(--color-muted-foreground); }
+.dg-question { font-size: 15px; line-height: 1.5; margin-bottom: 12px; overflow-wrap: anywhere; }
+.dg-question p { margin: 0 0 8px; }
+#dg-answer { resize: vertical; min-height: 84px; font-family: inherit; color: var(--color-foreground); }
+#form-diagnostic .ob-step.hidden { display: none; }
+.dg-results { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.dg-result {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 4px 10px;
+  align-items: center;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-card);
+}
+.dg-result.weak { border-color: var(--color-warning-text); }
+.dg-result-name { font-weight: 700; font-size: 14px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; overflow-wrap: anywhere; }
+.dg-result-score { font-weight: 700; font-size: 14px; font-variant-numeric: tabular-nums; }
+.dg-bar {
+  grid-column: 1 / -1;
+  height: 8px;
+  border-radius: var(--radius-full);
+  background: var(--color-muted);
+  overflow: hidden;
+}
+.dg-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: var(--radius-full);
+  background: var(--color-primary);
+}
+.dg-result.weak .dg-bar > span { background: var(--color-warning-text); }
+.dg-verdict { grid-column: 1 / -1; margin: 0; font-size: 13px; color: var(--color-muted-foreground); overflow-wrap: anywhere; }
+.dg-created { display: flex; flex-direction: column; gap: 8px; }
+.dg-created-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 40px;
+  padding: 8px 12px;
+  text-align: left;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-card);
+  color: var(--color-foreground);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.dg-created-row:hover { border-color: var(--color-primary); background: var(--color-muted); }
+.dg-created-row:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+.dg-empty { margin: 0; font-size: 13.5px; color: var(--color-muted-foreground); }
+#btn-diagnostic:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+#btn-diagnostic.hidden { display: none; }
+@media (max-width: 768px) {
+  #btn-diagnostic { min-height: 44px; }
+  .dg-created-row { min-height: 44px; }
 }

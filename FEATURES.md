@@ -60,6 +60,8 @@ A native **Rust + SQLite** personal learning studio built around the **Teacher A
 
 ### 7. Course Hierarchy, Adaptive Setup, Export & Activity
 - **Hierarchical Courses:** Any course can hold sub-courses to any depth. Sidebar shows a collapsible tree with a `+` on each row; dashboard cards list their sub-courses; the studio has a breadcrumb and a Sub-courses block. A parent's percentage is the average of everything inside it; empty "folder" courses do not drag down overall stats. Move a course from Settings → Course → Parent course. Deleting a parent keeps its sub-courses.
+- **Placement Check:** After a course is created (or from the studio's `Placement check` button) the app asks one open question per module, grades the answers, sets starting scores, and generates sub-courses for every module scored below 50 (up to four, weakest first). Re-running it never duplicates sub-courses.
+- **No Categories:** The parent course is the only grouping; a top-level course plays the role a category used to.
 - **AI Adaptive Setup:** Four short questions (goal, level, daily time, teaching style) generate a parent course with sub-courses, a target mastery, study habits, a Pomodoro preset, and a theme.
 - **Automatic Language:** No language picker. The tutor replies in the language the student writes in; course and module titles follow the language of the topic or goal text.
 - **Anki Export:** Terms tab → `Export to Anki (CSV)` downloads terms and open gaps as `Front,Back,Tags`.

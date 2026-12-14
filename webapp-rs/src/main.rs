@@ -2,7 +2,7 @@ mod ai;
 mod db;
 
 use crate::ai::{
-    ChatTurn, build_tutor_system_prompt, call_llm, generate_course_outline, generate_goal_roadmap,
+    ChatTurn, DiagAnswer, build_tutor_system_prompt, call_llm, generate_diagnostic_questions, grade_diagnostic, select_weak, topic_exists, generate_course_outline, generate_goal_roadmap,
     get_providers_status, is_valid_provider, parse_aristotle_update, refresh_gemini_models,
 };
 use crate::db::{AristotleDB, ModuleSeed};
@@ -545,6 +545,95 @@ async fn api_generate_goal(State(st): State<SharedState>, Json(body): Json<Value
         .into_response()
 }
 
+// ---------- Placement diagnostic ----------
+
+fn course_modules(course: &Value) -> Vec<(i64, String)> {
+    course["modules"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| Some((m["no"].as_i64()?, m["name"].as_str()?.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn api_diag_start(State(st): State<SharedState>, AxumPath(slug): AxumPath<String>) -> Response {
+    let Some(course) = st.db.get_course_detail(&slug) else {
+        return err_resp(StatusCode::NOT_FOUND, "Course not found");
+    };
+    let modules = course_modules(&course);
+    if modules.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "This course has no modules to assess");
+    }
+    let topic = course["topic"].as_str().unwrap_or("");
+    let (questions, gen_by) = generate_diagnostic_questions(&st.http, &st.db, topic, &modules).await;
+    Json(json!({ "questions": questions, "generated_by": gen_by })).into_response()
+}
+
+async fn api_diag_finish(
+    State(st): State<SharedState>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(course) = st.db.get_course_detail(&slug) else {
+        return err_resp(StatusCode::NOT_FOUND, "Course not found");
+    };
+    let answers: Vec<DiagAnswer> = match body.get("answers").cloned().map(serde_json::from_value) {
+        Some(Ok(a)) => a,
+        _ => return err_resp(StatusCode::BAD_REQUEST, "answers must be a list of answers"),
+    };
+    let modules = course_modules(&course);
+    let answers: Vec<DiagAnswer> = answers.into_iter().filter(|a| modules.iter().any(|(n, _)| *n == a.module_no)).collect();
+    if answers.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "No answers to grade");
+    }
+    let assessed: Vec<(i64, String)> = modules
+        .iter()
+        .filter(|(n, _)| answers.iter().any(|a| a.module_no == *n))
+        .cloned()
+        .collect();
+    let topic = course["topic"].as_str().unwrap_or("").to_string();
+    let (grades, gen_by) = grade_diagnostic(&st.http, &st.db, &topic, &modules, &assessed, &answers).await;
+
+    let scores: Vec<(i64, i64)> = grades.iter().map(|g| (g.module_no, g.score)).collect();
+    if let Err(e) = st.db.apply_placement(&slug, &scores) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+
+    let mut created = Vec::new();
+    if let Some((pid, _)) = st.db.course_id_category(&slug) {
+        let mut existing = st.db.child_topics(pid);
+        let s = |k: &str, d: &str| course[k].as_str().unwrap_or(d).to_string();
+        let (category, language, tone) = (s("category", "General"), s("language", "English"), s("tone", "balanced"));
+        let minutes = course["minutes"].as_i64().unwrap_or(45);
+        let target = course["target"].as_i64().unwrap_or(80);
+        for g in select_weak(&grades) {
+            let t = if g.focus_title.trim().is_empty() { g.module.clone() } else { g.focus_title.trim().to_string() };
+            if topic_exists(&existing, &t) {
+                continue;
+            }
+            let goal = format!("Close the gap: {}", g.verdict);
+            if let Ok(c) = st.db.create_course_in(&t, &language, &goal, &category, target, &tone, minutes, None, Some(pid), &g.outline) {
+                existing.push(t);
+                created.push(c);
+            }
+        }
+    }
+
+    let results: Vec<Value> = grades
+        .iter()
+        .map(|g| json!({ "module_no": g.module_no, "module": g.module, "score": g.score, "verdict": g.verdict, "weak": g.score < ai::DIAG_WEAK_BELOW }))
+        .collect();
+    Json(json!({
+        "results": results,
+        "created": created,
+        "course": st.db.get_course_detail(&slug),
+        "generated_by": gen_by,
+    }))
+    .into_response()
+}
+
 // ---------- Anki export ----------
 
 /// One CSV field with RFC 4180 quoting.
@@ -865,6 +954,8 @@ async fn main() {
         .route("/api/courses/{slug}/score", post(api_score))
         .route("/api/courses/{slug}/terms", post(api_add_term))
         .route("/api/courses/{slug}/chat", post(api_chat).delete(api_clear_chat))
+        .route("/api/courses/{slug}/diagnostic/start", post(api_diag_start))
+        .route("/api/courses/{slug}/diagnostic/finish", post(api_diag_finish))
         .route("/api/courses/{slug}/export.csv", get(api_export_csv))
         .route("/api/activity", get(api_activity))
         .route("/api/onboarding", post(api_onboarding))

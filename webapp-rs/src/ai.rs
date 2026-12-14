@@ -880,6 +880,310 @@ Return ONLY valid JSON:
     (fallback, "template".into())
 }
 
+// ---------- Placement diagnostic ----------
+
+pub const DIAG_MAX_QUESTIONS: usize = 8;
+pub const DIAG_MAX_WEAK: usize = 4;
+pub const DIAG_WEAK_BELOW: i64 = 50;
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct DiagQuestion {
+    pub id: i64,
+    pub module_no: i64,
+    pub module: String,
+    pub question: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct DiagAnswer {
+    #[serde(default)]
+    pub id: i64,
+    pub module_no: i64,
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub answer: String,
+    #[serde(default)]
+    pub skipped: bool,
+}
+
+impl DiagAnswer {
+    pub fn is_skipped(&self) -> bool {
+        self.skipped || self.answer.trim().is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GradedModule {
+    pub module_no: i64,
+    pub module: String,
+    pub score: i64,
+    pub verdict: String,
+    pub focus_title: String,
+    pub outline: Vec<ModuleSeed>,
+}
+
+/// Which modules get a question (by 0-based index): 2 each if fewer than 3 modules, else 1 each, max 8 total.
+pub fn question_slots(module_count: usize) -> Vec<usize> {
+    if module_count == 0 {
+        return vec![];
+    }
+    if module_count < 3 {
+        return (0..module_count).flat_map(|i| [i, i]).collect();
+    }
+    if module_count <= DIAG_MAX_QUESTIONS {
+        return (0..module_count).collect();
+    }
+    // Too many modules: spread the questions evenly across the course.
+    (0..DIAG_MAX_QUESTIONS)
+        .map(|k| k * module_count / DIAG_MAX_QUESTIONS)
+        .collect()
+}
+
+pub fn template_question(module_name: &str, repeat: bool) -> String {
+    if repeat {
+        format!("Give a concrete example of {module_name} in practice and say what could go wrong.")
+    } else {
+        format!("Explain in your own words: {module_name}. What do you already know about it?")
+    }
+}
+
+/// Template questions for every slot. `modules` is `(no, name)`.
+pub fn fallback_questions(modules: &[(i64, String)]) -> Vec<DiagQuestion> {
+    let slots = question_slots(modules.len());
+    let mut seen = std::collections::HashSet::new();
+    slots
+        .iter()
+        .enumerate()
+        .map(|(i, &mi)| {
+            let (no, name) = &modules[mi];
+            let repeat = !seen.insert(mi);
+            DiagQuestion {
+                id: i as i64 + 1,
+                module_no: *no,
+                module: name.clone(),
+                question: template_question(name, repeat),
+            }
+        })
+        .collect()
+}
+
+/// Parses the LLM question reply; needs one non-empty question per slot, in order.
+pub fn parse_questions(raw: &str, modules: &[(i64, String)]) -> Option<Vec<DiagQuestion>> {
+    let v = extract_json_block(raw)?;
+    let arr = v["questions"].as_array()?;
+    let slots = question_slots(modules.len());
+    if slots.is_empty() || arr.len() < slots.len() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (i, &mi) in slots.iter().enumerate() {
+        let q = arr[i]["question"].as_str().or_else(|| arr[i].as_str())?.trim();
+        if q.is_empty() {
+            return None;
+        }
+        out.push(DiagQuestion { id: i as i64 + 1, module_no: modules[mi].0, module: modules[mi].1.clone(), question: q.to_string() });
+    }
+    Some(out)
+}
+
+pub async fn generate_diagnostic_questions(
+    http: &Client,
+    db: &AristotleDB,
+    topic: &str,
+    modules: &[(i64, String)],
+) -> (Vec<DiagQuestion>, String) {
+    let slots = question_slots(modules.len());
+    let list: Vec<String> = slots
+        .iter()
+        .enumerate()
+        .map(|(i, &mi)| format!("{}. module {}: {}", i + 1, modules[mi].0, modules[mi].1))
+        .collect();
+    let prompt = format!(
+        r#"Course topic: {topic}
+
+Write a placement diagnostic with exactly {} questions, one per line below, in this order:
+{}
+
+Rules:
+- Short open questions that reveal real understanding of that module: not yes/no, not trivia, answerable in 1-3 sentences.
+- Difficulty increases with module order.
+- Write in the same language as the course topic and module names.
+
+Return ONLY valid JSON: {{"questions":[{{"module_no":1,"question":"..."}}]}} with one entry per line, same order."#,
+        slots.len(),
+        list.join("\n")
+    );
+    let turns = vec![ChatTurn { role: "user".into(), content: prompt }];
+    if let Ok((raw, prov, m)) =
+        call_llm(http, db, "You are a placement examiner. Output strict JSON only.", &turns, None, None, true, "plan").await
+        && let Some(qs) = parse_questions(&raw, modules)
+    {
+        return (qs, format!("ai:{prov}/{m}"));
+    }
+    (fallback_questions(modules), "template".into())
+}
+
+fn clamp_score(v: &Value) -> Option<i64> {
+    let f = v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+    if !f.is_finite() {
+        return None;
+    }
+    Some((f.round() as i64).clamp(0, 100))
+}
+
+/// Outline from the grader -> seeds: first module diag 10 with units at 10, rest diag None without units.
+pub fn outline_to_seeds(outline: &Value, fallback_topic: &str) -> Vec<ModuleSeed> {
+    let mut out: Vec<ModuleSeed> = Vec::new();
+    if let Some(arr) = outline.as_array() {
+        for m in arr {
+            let name = m["name"].as_str().or_else(|| m.as_str()).unwrap_or("").trim();
+            if name.is_empty() {
+                continue;
+            }
+            if out.len() >= 4 {
+                break;
+            }
+            let first = out.is_empty();
+            let units = if first {
+                m["units"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|u| u.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .take(4)
+                            .map(|s| UnitSeed { name: s.to_string(), score: Some(10) })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                vec![]
+            };
+            out.push(ModuleSeed { name: name.to_string(), diag: if first { Some(10) } else { None }, units });
+        }
+    }
+    if out.is_empty() { fallback_course_modules(fallback_topic) } else { out }
+}
+
+/// Template grade: skipped 10, answered 40, averaged per module. `assessed` is `(no, name)`.
+pub fn fallback_grades(assessed: &[(i64, String)], answers: &[DiagAnswer]) -> Vec<GradedModule> {
+    assessed
+        .iter()
+        .map(|(no, name)| {
+            let mine: Vec<&DiagAnswer> = answers.iter().filter(|a| a.module_no == *no).collect();
+            let total: i64 = mine.iter().map(|a| if a.is_skipped() { 10 } else { 40 }).sum();
+            let score = if mine.is_empty() { 10 } else { (total as f64 / mine.len() as f64).round() as i64 };
+            let any_answered = mine.iter().any(|a| !a.is_skipped());
+            GradedModule {
+                module_no: *no,
+                module: name.clone(),
+                score: score.clamp(0, 100),
+                verdict: if any_answered { "Needs review".into() } else { "Not known yet".into() },
+                focus_title: name.clone(),
+                outline: outline_to_seeds(&Value::Null, name),
+            }
+        })
+        .collect()
+}
+
+/// Parses the grader reply. Modules missing from the reply fall back to the template grade.
+/// Returns `None` when the reply is not usable JSON at all.
+pub fn parse_grades(raw: &str, assessed: &[(i64, String)], answers: &[DiagAnswer]) -> Option<Vec<GradedModule>> {
+    let v = extract_json_block(raw)?;
+    let arr = v["modules"].as_array()?;
+    let fb = fallback_grades(assessed, answers);
+    let mut out = Vec::new();
+    let mut any = false;
+    for (i, (no, name)) in assessed.iter().enumerate() {
+        let hit = arr.iter().find(|m| m["module_no"].as_i64() == Some(*no) || m["module_no"].as_str().and_then(|s| s.trim().parse().ok()) == Some(*no));
+        let Some(m) = hit else {
+            out.push(fb[i].clone());
+            continue;
+        };
+        let Some(score) = clamp_score(&m["score"]) else {
+            out.push(fb[i].clone());
+            continue;
+        };
+        any = true;
+        let verdict = m["verdict"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&fb[i].verdict).to_string();
+        let focus = m["focus_title"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(name).to_string();
+        out.push(GradedModule {
+            module_no: *no,
+            module: name.clone(),
+            score,
+            verdict,
+            outline: outline_to_seeds(&m["outline"], &focus),
+            focus_title: focus,
+        });
+    }
+    if any { Some(out) } else { None }
+}
+
+pub async fn grade_diagnostic(
+    http: &Client,
+    db: &AristotleDB,
+    topic: &str,
+    modules: &[(i64, String)],
+    assessed: &[(i64, String)],
+    answers: &[DiagAnswer],
+) -> (Vec<GradedModule>, String) {
+    let mod_lines: Vec<String> = modules.iter().map(|(n, name)| format!("{n}. {name}")).collect();
+    let qa: Vec<String> = answers
+        .iter()
+        .map(|a| {
+            format!(
+                "Module {} | Q{}: {}\nAnswer: {}",
+                a.module_no,
+                a.id,
+                a.question.trim(),
+                if a.is_skipped() { "(student does not know)" } else { a.answer.trim() }
+            )
+        })
+        .collect();
+    let nos: Vec<String> = assessed.iter().map(|(n, _)| n.to_string()).collect();
+    let prompt = format!(
+        r#"Course topic: {topic}
+Modules:
+{}
+
+Placement answers:
+{}
+
+Grade honestly and strictly, per module (assessed modules: {}). Skipped = 0-10, vague or partly wrong = 20-45, correct basics = 50-70, precise with reasoning = 75-90.
+Write "verdict", "focus_title" and outline titles in the language the student answered in (use the language of the course topic if everything was skipped).
+"outline" (3-4 modules, only the first has 3-4 units, the others have "units": []) only needs to be filled for modules scoring below 50; use [] otherwise. It is a remedial mini-course for that module's gap.
+
+Return ONLY valid JSON, one entry per assessed module:
+{{"modules":[{{"module_no":1,"score":0,"verdict":"one short sentence about what they know / miss","focus_title":"short title for a remedial sub-course","outline":[{{"name":"module title","units":["unit","unit","unit"]}},{{"name":"module title","units":[]}}]}}]}}"#,
+        mod_lines.join("\n"),
+        qa.join("\n\n"),
+        nos.join(", ")
+    );
+    let turns = vec![ChatTurn { role: "user".into(), content: prompt }];
+    if let Ok((raw, prov, m)) =
+        call_llm(http, db, "You are a strict placement grader. Output strict JSON only.", &turns, None, None, true, "plan").await
+        && let Some(g) = parse_grades(&raw, assessed, answers)
+    {
+        return (g, format!("ai:{prov}/{m}"));
+    }
+    (fallback_grades(assessed, answers), "template".into())
+}
+
+/// Weakest first (ties by module order), score < 50, at most `DIAG_MAX_WEAK`.
+pub fn select_weak(grades: &[GradedModule]) -> Vec<&GradedModule> {
+    let mut weak: Vec<&GradedModule> = grades.iter().filter(|g| g.score < DIAG_WEAK_BELOW).collect();
+    weak.sort_by_key(|g| (g.score, g.module_no));
+    weak.truncate(DIAG_MAX_WEAK);
+    weak
+}
+
+pub fn topic_exists(existing: &[String], topic: &str) -> bool {
+    let t = topic.trim().to_lowercase();
+    existing.iter().any(|e| e.trim().to_lowercase() == t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -921,5 +1225,101 @@ mod tests {
     fn test_prompt_documents_gap_id() {
         let p = build_tutor_system_prompt(&json!({"topic": "x"}));
         assert!(p.contains("\"gap_id\""));
+    }
+
+    fn mods3() -> Vec<(i64, String)> {
+        vec![(1, "A".into()), (2, "B".into()), (3, "C".into())]
+    }
+
+    fn ans(no: i64, text: &str, skipped: bool) -> DiagAnswer {
+        DiagAnswer { id: no, module_no: no, question: "q".into(), answer: text.into(), skipped }
+    }
+
+    #[test]
+    fn diag_question_counts() {
+        assert_eq!(question_slots(0).len(), 0);
+        assert_eq!(question_slots(1), vec![0, 0]);
+        assert_eq!(question_slots(2), vec![0, 0, 1, 1]);
+        assert_eq!(question_slots(3).len(), 3);
+        assert_eq!(question_slots(8).len(), 8);
+        let s = question_slots(20);
+        assert_eq!(s.len(), 8);
+        assert!(s.windows(2).all(|w| w[0] < w[1]) && s[7] < 20);
+    }
+
+    #[test]
+    fn diag_fallback_questions_template() {
+        let qs = fallback_questions(&mods3());
+        assert_eq!(qs.len(), 3);
+        assert_eq!(qs[1].id, 2);
+        assert_eq!(qs[1].module_no, 2);
+        assert_eq!(qs[1].question, "Explain in your own words: B. What do you already know about it?");
+        let two = fallback_questions(&mods3()[..2]);
+        assert_eq!(two.len(), 4);
+        assert_ne!(two[0].question, two[1].question);
+    }
+
+    #[test]
+    fn diag_parse_questions() {
+        let raw = "```json\n{\"questions\":[{\"module_no\":1,\"question\":\"Q1?\"},{\"module_no\":2,\"question\":\"Q2?\"},{\"module_no\":3,\"question\":\"Q3?\"}]}\n```";
+        let qs = parse_questions(raw, &mods3()).unwrap();
+        assert_eq!(qs.len(), 3);
+        assert_eq!(qs[2].question, "Q3?");
+        assert_eq!(qs[2].module, "C");
+        assert!(parse_questions("{\"questions\":[{\"question\":\"x\"}]}", &mods3()).is_none());
+        assert!(parse_questions("nope", &mods3()).is_none());
+    }
+
+    #[test]
+    fn diag_grades_parse_and_clamp() {
+        let raw = r#"{"modules":[
+          {"module_no":1,"score":150,"verdict":"Great","focus_title":"","outline":[]},
+          {"module_no":2,"score":-5,"verdict":"Weak","focus_title":"Fix B","outline":[{"name":"B1","units":["u1","u2","u3","u4","u5"]},{"name":"B2","units":["x"]}]}
+        ]}"#;
+        let a = vec![ans(1, "good", false), ans(2, "", false), ans(3, "x", true)];
+        let assessed = mods3();
+        let g = parse_grades(raw, &assessed, &a).unwrap();
+        assert_eq!(g[0].score, 100);
+        assert_eq!(g[1].score, 0);
+        assert_eq!(g[1].focus_title, "Fix B");
+        assert_eq!(g[0].focus_title, "A");
+        assert_eq!(g[1].outline.len(), 2);
+        assert_eq!(g[1].outline[0].units.len(), 4);
+        assert_eq!(g[1].outline[0].diag, Some(10));
+        assert!(g[1].outline[1].units.is_empty() && g[1].outline[1].diag.is_none());
+        // module 3 missing from reply -> template grade (skipped => 10)
+        assert_eq!(g[2].score, 10);
+        assert!(parse_grades("garbage", &assessed, &a).is_none());
+    }
+
+    #[test]
+    fn diag_grades_fallback_average() {
+        let a = vec![ans(1, "text", false), ans(2, "  ", false), ans(1, "", true), ans(3, "y", true)];
+        let g = fallback_grades(&mods3(), &a);
+        assert_eq!(g[0].score, 25);
+        assert_eq!(g[0].verdict, "Needs review");
+        assert_eq!(g[1].score, 10);
+        assert_eq!(g[1].verdict, "Not known yet");
+        assert_eq!(g[2].score, 10);
+        assert_eq!(g[2].outline[0].name, "Foundations of C");
+    }
+
+    fn gm(no: i64, score: i64) -> GradedModule {
+        GradedModule { module_no: no, module: format!("M{no}"), score, verdict: String::new(), focus_title: String::new(), outline: vec![] }
+    }
+
+    #[test]
+    fn diag_weak_selection() {
+        let g: Vec<GradedModule> = [(1, 30), (2, 50), (3, 5), (4, 30), (5, 10), (6, 49), (7, 0)].iter().map(|&(n, s)| gm(n, s)).collect();
+        let w: Vec<i64> = select_weak(&g).iter().map(|x| x.module_no).collect();
+        assert_eq!(w, vec![7, 3, 5, 1]);
+        assert!(select_weak(&[gm(1, 50), gm(2, 90)]).is_empty());
+    }
+
+    #[test]
+    fn diag_duplicate_topic() {
+        let ex = vec!["  Fix B ".to_string()];
+        assert!(topic_exists(&ex, "fix b"));
+        assert!(!topic_exists(&ex, "Fix C"));
     }
 }

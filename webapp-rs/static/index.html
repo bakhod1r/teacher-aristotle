@@ -274,13 +274,12 @@
           <div id="goals-grid" class="goals-grid"></div>
         </div>
 
-        <!-- Multi-Course Grid (Grouped by Category) -->
+        <!-- Course grid (root courses) -->
         <div class="section-block">
           <div class="section-header">
-            <h2>Courses by Category</h2>
+            <h2>Courses</h2>
             <span class="section-hint">Nest sub-courses inside a course (e.g. System Design &rarr; Caching &rarr; Consistent Hashing)</span>
           </div>
-          <div id="category-filter-bar" class="category-filter-bar" role="tablist" aria-label="Filter courses by category"></div>
           <div id="courses-grid" class="courses-by-cat"></div>
         </div>
       </section>
@@ -307,6 +306,14 @@
           </div>
 
           <div class="studio-controls">
+            <button id="btn-diagnostic" class="toggle-pill hidden" type="button" title="Quick questions to find what you already know">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="8" y="2" width="8" height="4" rx="1"></rect>
+                <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
+                <path d="m9 14 2 2 4-4"></path>
+              </svg>
+              <span>Placement check</span>
+            </button>
             <button id="btn-focus-toggle" class="toggle-pill" type="button" aria-pressed="false" title="Toggle Distraction-Free Focus Mode">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M8 3H5a2 2 0 0 0-2 2v3"></path>
@@ -524,6 +531,73 @@
     </div>
   </div>
 
+  <!-- MODAL: PLACEMENT CHECK (DIAGNOSTIC) -->
+  <div id="modal-diagnostic" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-diagnostic-title">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="modal-diagnostic-title">Placement check</h2>
+          <p id="dg-subtitle" class="dg-subtitle"></p>
+        </div>
+        <button class="icon-btn modal-close" type="button" data-close="modal-diagnostic" id="btn-dg-close" aria-label="Close">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <form id="form-diagnostic" class="modal-form" novalidate>
+        <div class="ob-step" data-dg-state="intro">
+          <p class="dg-text">A few quick questions to find what you already know. Honest answers give a better plan &mdash; it is fine not to know.</p>
+        </div>
+
+        <div class="ob-step hidden" data-dg-state="loading">
+          <div class="ob-loading" role="status" aria-live="polite">
+            <span class="ob-spinner" aria-hidden="true"></span>
+            <span>Preparing your questions&hellip;</span>
+          </div>
+        </div>
+
+        <div class="ob-step hidden" data-dg-state="questions">
+          <div class="ob-progress" id="dg-dots" role="img" aria-label="Question 1 of 1"></div>
+          <div class="dg-qhead">
+            <span id="dg-count" class="dg-count" aria-live="polite"></span>
+            <span id="dg-module" class="badge badge-violet"></span>
+          </div>
+          <div id="dg-question" class="dg-question msg-body"></div>
+          <div class="field">
+            <label for="dg-answer" class="sr-only">Your answer</label>
+            <textarea id="dg-answer" rows="3" maxlength="4000" placeholder="Your answer, in your own words"></textarea>
+            <span class="field-hint">Ctrl/Cmd + Enter for next.</span>
+          </div>
+        </div>
+
+        <div class="ob-step hidden" data-dg-state="evaluating">
+          <div class="ob-loading" role="status" aria-live="polite">
+            <span class="ob-spinner" aria-hidden="true"></span>
+            <span>Checking your answers and building your plan&hellip; this can take up to a minute</span>
+          </div>
+        </div>
+
+        <div class="ob-step hidden" data-dg-state="results">
+          <ul id="dg-results" class="dg-results"></ul>
+          <h3 class="ob-summary-title">New sub-courses for your gaps</h3>
+          <div id="dg-created" class="dg-created"></div>
+        </div>
+
+        <p id="dg-error" class="ob-error hidden" role="alert"></p>
+
+        <div class="modal-footer">
+          <button id="btn-dg-skip" class="btn btn-ghost" type="button">Skip for now</button>
+          <button id="btn-dg-back" class="btn btn-ghost hidden" type="button">Back</button>
+          <button id="btn-dg-idk" class="btn btn-ghost hidden" type="button">I don't know</button>
+          <button id="btn-dg-primary" class="btn btn-primary" type="submit">Start</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- MODAL: NEW COURSE / GENERATE FROM GOAL -->
   <div id="modal-create" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-create-title">
     <div class="modal">
@@ -575,26 +649,6 @@
           <select id="nc-parent">
             <option value="">None (top-level course)</option>
           </select>
-        </div>
-        <div class="field-row">
-          <div class="field">
-            <label for="nc-category" class="label-with-tip">
-              <span>Category</span>
-              <span class="tip-badge" tabindex="0" data-tip="Groups related sub-courses together — e.g. System Design -> Load Balancing, Consistent Hashing, Caching.">?</span>
-            </label>
-            <input id="nc-category" type="text" list="category-suggestions" placeholder="e.g. System Design, Backend, AI" value="System Design" aria-describedby="nc-category-hint" />
-            <span id="nc-category-hint" class="field-hint hidden">Inherited from parent course</span>
-            <datalist id="category-suggestions">
-              <option value="System Design"></option>
-              <option value="Backend Engineering"></option>
-              <option value="Databases"></option>
-              <option value="Algorithms &amp; DS"></option>
-              <option value="AI &amp; ML"></option>
-              <option value="DevOps &amp; Cloud"></option>
-              <option value="Frontend"></option>
-              <option value="Languages"></option>
-            </datalist>
-          </div>
         </div>
         <div class="field">
           <label for="nc-goal" class="label-with-tip">
@@ -854,11 +908,6 @@
               <option value="">None (top-level course)</option>
             </select>
             <span class="field-hint">Nest this course under another one. Choose None to make it top-level.</span>
-          </div>
-          <div class="field">
-            <label for="course-category-input">Category</label>
-            <input id="course-category-input" type="text" list="category-suggestions" placeholder="e.g. System Design" />
-            <span class="field-hint">Move this course into any category folder (saves automatically on blur/Enter).</span>
           </div>
           <div class="field">
             <label for="course-tone-select">Tutor Tone</label>

@@ -4,8 +4,6 @@ const state = {
   dashboard: null,
   providers: null,
   currentCourse: null,
-  selectedCategory: "ALL",
-  collapsedCats: new Set(),
   collapsedCourses: loadCollapsedCourses(),
   sendingChat: false,
   bionicMode: false,
@@ -564,44 +562,7 @@ function populateParentSelect(selectEl, { exclude = new Set(), selected = "" } =
   selectEl.value = Array.from(selectEl.options).some((o) => o.value === selected) ? selected : "";
 }
 
-function syncCreateParent() {
-  const sel = $("nc-parent");
-  const cat = $("nc-category");
-  const hint = $("nc-category-hint");
-  if (!sel || !cat) return;
-  const parent = sel.value ? state.dashboard?.courses?.find((c) => c.slug === sel.value) : null;
-  if (parent) {
-    cat.value = parent.category || "General";
-    cat.readOnly = true;
-    hint?.classList.remove("hidden");
-  } else {
-    cat.readOnly = false;
-    hint?.classList.add("hidden");
-  }
-}
-
 // ---------- Render: Sidebar & Dashboard ----------
-
-function groupCoursesByCategory(courses) {
-  const tree = buildCourseTree(courses);
-  const map = new Map();
-  // A whole tree lives under its ROOT course's category.
-  for (const r of tree.roots) {
-    const cat = (r.category || "General").trim() || "General";
-    if (!map.has(cat)) map.set(cat, { roots: [], members: [] });
-    const g = map.get(cat);
-    g.roots.push(r);
-    g.members.push(r);
-    walkSubtree(tree, r, (n) => g.members.push(n));
-  }
-  return Array.from(map.entries())
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([name, g]) => {
-      const scored = g.members.filter((x) => !x.is_container);
-      const avg = scored.length ? Math.round(scored.reduce((s, x) => s + (x.overall || 0), 0) / scored.length) : 0;
-      return { name, items: g.roots, members: g.members, overall: avg, tree };
-    });
-}
 
 function renderSidebarCourses() {
   const courses = state.dashboard?.courses || [];
@@ -613,70 +574,45 @@ function renderSidebarCourses() {
     return;
   }
 
-  const groups = groupCoursesByCategory(courses);
-  $("sidebar-courses").innerHTML = groups
-    .map((g) => {
-      const isCollapsed = state.collapsedCats.has(g.name);
-      const seen = new Set();
-      const renderNode = (c) => {
-        if (seen.has(c.slug)) return "";
-        seen.add(c.slug);
-        const kids = g.tree.kids.get(c.slug) || [];
-        const open = !state.collapsedCourses.has(c.slug);
-        const pct = rollupOf(c);
-        const name = escapeHtml(c.topic);
-        const toggle = kids.length
-          ? `<button class="sb-toggle ${open ? "open" : ""}" type="button" data-toggle-course="${escapeHtml(c.slug)}" aria-expanded="${open ? "true" : "false"}" aria-label="${open ? "Collapse" : "Expand"} ${name}">
-               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"></polyline></svg>
-             </button>`
-          : `<span class="sb-toggle-spacer" aria-hidden="true"></span>`;
-        const childrenHtml = kids.length && open ? `<div class="sb-kids">${kids.map(renderNode).join("")}</div>` : "";
-        return `
-          <div class="sb-node">
-            <div class="sb-row">
-              ${toggle}
-              <button class="sidebar-course-item ${c.slug === activeSlug ? "active" : ""}" type="button" data-open-course="${escapeHtml(c.slug)}" title="${name}">
-                <div class="sidebar-course-top">
-                  <span class="sidebar-course-name">${name}</span>
-                  <span class="sidebar-course-pct">${pct}%</span>
-                </div>
-                <div class="sidebar-course-bar" aria-hidden="true">
-                  <span style="width:${pct}%"></span>
-                </div>
-              </button>
-              <button class="sb-add" type="button" data-add-child="${escapeHtml(c.slug)}" title="Add sub-course under ${name}" aria-label="Add sub-course under ${name}">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true">
-                  <line x1="12" y1="5" x2="12" y2="19"></line>
-                  <line x1="5" y1="12" x2="19" y2="12"></line>
-                </svg>
-              </button>
+  const tree = buildCourseTree(courses);
+  const seen = new Set();
+  const renderNode = (c) => {
+    if (seen.has(c.slug)) return "";
+    seen.add(c.slug);
+    const kids = tree.kids.get(c.slug) || [];
+    const open = !state.collapsedCourses.has(c.slug);
+    const pct = rollupOf(c);
+    const name = escapeHtml(c.topic);
+    const toggle = kids.length
+      ? `<button class="sb-toggle ${open ? "open" : ""}" type="button" data-toggle-course="${escapeHtml(c.slug)}" aria-expanded="${open ? "true" : "false"}" aria-label="${open ? "Collapse" : "Expand"} ${name}">
+           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"></polyline></svg>
+         </button>`
+      : `<span class="sb-toggle-spacer" aria-hidden="true"></span>`;
+    const childrenHtml = kids.length && open ? `<div class="sb-kids">${kids.map(renderNode).join("")}</div>` : "";
+    return `
+      <div class="sb-node">
+        <div class="sb-row">
+          ${toggle}
+          <button class="sidebar-course-item ${c.slug === activeSlug ? "active" : ""}" type="button" data-open-course="${escapeHtml(c.slug)}" title="${name}">
+            <div class="sidebar-course-top">
+              <span class="sidebar-course-name">${name}</span>
+              <span class="sidebar-course-pct">${pct}%</span>
             </div>
-            ${childrenHtml}
-          </div>`;
-      };
-      const childrenHtml = g.items.map(renderNode).join("");
-
-      return `
-        <div class="sidebar-cat-group ${isCollapsed ? "collapsed" : ""}">
-          <div style="display:flex;align-items:center;gap:2px;">
-            <button class="sidebar-cat-head" type="button" data-toggle-cat="${escapeHtml(g.name)}">
-              <svg class="sidebar-cat-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polyline points="6 9 12 15 18 9"></polyline>
-              </svg>
-              <span class="sidebar-cat-title">${escapeHtml(g.name)}</span>
-              <span class="sidebar-cat-pct">${g.overall}%</span>
-            </button>
-            <button class="sidebar-cat-add" type="button" data-add-subcourse="${escapeHtml(g.name)}" title="Add course in ${escapeHtml(g.name)}" aria-label="Add course in ${escapeHtml(g.name)}">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
-                <line x1="12" y1="5" x2="12" y2="19"></line>
-                <line x1="5" y1="12" x2="19" y2="12"></line>
-              </svg>
-            </button>
-          </div>
-          <div class="sidebar-cat-children">${childrenHtml}</div>
-        </div>`;
-    })
-    .join("");
+            <div class="sidebar-course-bar" aria-hidden="true">
+              <span style="width:${pct}%"></span>
+            </div>
+          </button>
+          <button class="sb-add" type="button" data-add-child="${escapeHtml(c.slug)}" title="Add sub-course under ${name}" aria-label="Add sub-course under ${name}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+            </svg>
+          </button>
+        </div>
+        ${childrenHtml}
+      </div>`;
+  };
+  $("sidebar-courses").innerHTML = tree.roots.map(renderNode).join("");
 }
 
 function renderDashboard() {
@@ -723,10 +659,8 @@ function renderDashboard() {
     goalsSec.classList.add("hidden");
   }
 
-  // Courses Grid (Grouped by Category)
-  const filterBar = $("category-filter-bar");
+  // Courses grid: root courses only (sub-courses nest inside cards)
   if (!courses.length) {
-    if (filterBar) filterBar.innerHTML = "";
     $("courses-grid").innerHTML = `
       <div class="empty-state">
         <h3>Start Your Mastery Journey</h3>
@@ -741,24 +675,7 @@ function renderDashboard() {
     return;
   }
 
-  const groups = groupCoursesByCategory(courses);
-  if (state.selectedCategory !== "ALL" && !groups.some((g) => g.name === state.selectedCategory)) {
-    state.selectedCategory = "ALL";
-  }
-
-  if (filterBar) {
-    filterBar.innerHTML =
-      `<button class="cat-filter-pill ${state.selectedCategory === "ALL" ? "active" : ""}" type="button" data-filter-cat="ALL">All (${courses.length})</button>` +
-      groups
-        .map(
-          (g) =>
-            `<button class="cat-filter-pill ${state.selectedCategory === g.name ? "active" : ""}" type="button" data-filter-cat="${escapeHtml(g.name)}">${escapeHtml(g.name)} &middot; ${g.overall}%</button>`
-        )
-        .join("");
-  }
-
-  const visibleGroups =
-    state.selectedCategory === "ALL" ? groups : groups.filter((g) => g.name === state.selectedCategory);
+  const tree = buildCourseTree(courses);
 
   const renderCourseCard = (c, idx, tree) => {
     const kids = tree.kids.get(c.slug) || [];
@@ -844,26 +761,7 @@ function renderDashboard() {
       </article>`;
   };
 
-  $("courses-grid").innerHTML = visibleGroups
-    .map(
-      (g) => `
-      <section class="cat-section">
-        <div class="cat-section-head">
-          <div class="cat-section-left">
-            <h3 class="cat-section-title">${escapeHtml(g.name)}</h3>
-            <span class="badge badge-violet">${g.members.length} course${g.members.length === 1 ? "" : "s"}</span>
-            <span class="badge badge-cyan">${g.overall}% avg</span>
-          </div>
-          <div class="cat-section-right">
-            <button class="btn btn-secondary btn-sm" type="button" data-add-subcourse="${escapeHtml(g.name)}">+ Add Course</button>
-          </div>
-        </div>
-        <div class="courses-grid">
-          ${g.items.map((c, i) => renderCourseCard(c, i, g.tree)).join("")}
-        </div>
-      </section>`
-    )
-    .join("");
+  $("courses-grid").innerHTML = `<div class="courses-grid">${tree.roots.map((c, i) => renderCourseCard(c, i, tree)).join("")}</div>`;
 }
 
 // ---------- Render: Course Studio ----------
@@ -886,6 +784,7 @@ function renderCourseStudio() {
     ? `${subCount} sub-course${subCount === 1 ? "" : "s"} · progress is the average of everything inside`
     : `Target ${c.target}% · Focus: ${c.focus_unit || "Not set"}${c.goal ? " · " + c.goal : ""}`;
   $("course-tone-select").value = c.tone || "balanced";
+  $("btn-diagnostic").classList.toggle("hidden", Boolean(c.is_container) || !(c.modules || []).length);
   $("score-focus-label").textContent = c.focus_unit || "select a unit in Skill Map";
 
   renderChatMessages();
@@ -1377,14 +1276,10 @@ async function manualScore(result, kind) {
 
 // ---------- Modals ----------
 
-function openCreateModal(mode = "course", presetCategory = null, presetParentSlug = null) {
+function openCreateModal(mode = "course", presetParentSlug = null) {
   $("modal-create").classList.remove("hidden");
   setCreateMode(mode);
   populateParentSelect($("nc-parent"), { selected: presetParentSlug || "" });
-  if (presetCategory && $("nc-category") && !presetParentSlug) {
-    $("nc-category").value = presetCategory;
-  }
-  syncCreateParent();
   if (state.providers) {
     const plan = state.providers.roles?.plan;
     const prov = plan?.provider || state.providers.active_provider;
@@ -1418,7 +1313,6 @@ function openSettingsModal(defaultCat = "ai") {
   $("settings-course-empty")?.classList.toggle("hidden", hasCourse);
   $("settings-course-controls")?.classList.toggle("hidden", !hasCourse);
   if (hasCourse) {
-    if ($("course-category-input")) $("course-category-input").value = state.currentCourse.category || "General";
     renderSettingsParentSelect();
     $("course-tone-select").value = state.currentCourse.tone || "balanced";
     const tgt = String(state.currentCourse.target || 80);
@@ -1583,6 +1477,313 @@ async function submitOnboarding() {
   if (courses[0]?.slug) openCourse(courses[0].slug);
 }
 
+// ---------- Placement check (diagnostic) ----------
+
+const dg = {
+  slug: "",
+  topic: "",
+  phase: "intro", // intro | loading | questions | evaluating | results | error
+  errFrom: "", // start | finish
+  questions: [],
+  answers: [], // { answer, skipped } per question
+  idx: 0,
+  busy: false,
+  token: 0, // bumps whenever the modal is bound to a fresh run; late responses are dropped
+  result: null,
+};
+
+function setDgError(msg) {
+  const el = $("dg-error");
+  el.textContent = msg || "";
+  el.classList.toggle("hidden", !msg);
+}
+
+function setDgBusy(busy) {
+  dg.busy = busy;
+  const overlay = $("modal-diagnostic");
+  if (busy) overlay.dataset.busy = "1";
+  else delete overlay.dataset.busy;
+  $("form-diagnostic").setAttribute("aria-busy", busy ? "true" : "false");
+  $("form-diagnostic").querySelectorAll("button, textarea").forEach((el) => {
+    el.disabled = busy;
+  });
+  $("btn-dg-close").disabled = busy;
+}
+
+function resetDiagnostic(slug, topic) {
+  dg.token += 1;
+  dg.slug = slug;
+  dg.topic = topic || "";
+  dg.phase = "intro";
+  dg.errFrom = "";
+  dg.questions = [];
+  dg.answers = [];
+  dg.idx = 0;
+  dg.result = null;
+  setDgError("");
+}
+
+function dgSaveAnswer() {
+  if (dg.phase !== "questions" || !dg.questions[dg.idx]) return;
+  const text = $("dg-answer").value.trim();
+  dg.answers[dg.idx] = { answer: text, skipped: text === "" };
+}
+
+function renderDgResults() {
+  const res = dg.result || {};
+  $("dg-results").innerHTML = (res.results || [])
+    .map((r) => {
+      const score = Math.max(0, Math.min(100, Math.round(Number(r.score) || 0)));
+      return `<li class="dg-result ${r.weak ? "weak" : ""}">
+        <span class="dg-result-name">${escapeHtml(r.module || `Module ${r.module_no}`)}${r.weak ? ` <span class="badge badge-warn">Needs work</span>` : ""}</span>
+        <span class="dg-result-score">${score}%</span>
+        <span class="dg-bar" role="img" aria-label="Score ${score} percent"><span style="width:${score}%"></span></span>
+        <p class="dg-verdict">${escapeHtml(r.verdict || "")}</p>
+      </li>`;
+    })
+    .join("");
+  const created = res.created || [];
+  $("dg-created").innerHTML = created.length
+    ? created
+        .map(
+          (c) => `<button class="dg-created-row" type="button" data-dg-open="${escapeHtml(c.slug)}">
+            <span>${escapeHtml(c.topic || c.slug)}</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"></polyline></svg>
+          </button>`
+        )
+        .join("")
+    : `<p class="dg-empty">No gaps big enough to need a separate course.</p>`;
+}
+
+function renderDiagnostic(focus = true) {
+  const phase = dg.phase;
+  const uiState = phase === "error" ? (dg.errFrom === "finish" ? "questions" : "intro") : phase;
+  document.querySelectorAll("[data-dg-state]").forEach((el) => {
+    el.classList.toggle("hidden", el.dataset.dgState !== uiState);
+  });
+  $("dg-subtitle").textContent = dg.topic;
+  const skip = $("btn-dg-skip");
+  const back = $("btn-dg-back");
+  const idk = $("btn-dg-idk");
+  const primary = $("btn-dg-primary");
+  const busyPhase = phase === "loading" || phase === "evaluating";
+  document.querySelector("#form-diagnostic .modal-footer").classList.toggle("hidden", busyPhase);
+
+  const last = dg.questions.length - 1;
+  if (uiState === "questions") {
+    const q = dg.questions[dg.idx];
+    const n = dg.questions.length;
+    $("dg-count").textContent = `Question ${dg.idx + 1} of ${n}`;
+    $("dg-module").textContent = q.module || `Module ${q.module_no}`;
+    $("dg-question").innerHTML = renderMarkdown(q.question);
+    $("dg-answer").value = dg.answers[dg.idx]?.answer || "";
+    $("dg-dots").innerHTML = dg.questions
+      .map((_, i) => `<span class="ob-dot ${i === dg.idx ? "current" : i < dg.idx ? "done" : ""}"></span>`)
+      .join("");
+    $("dg-dots").setAttribute("aria-label", `Question ${dg.idx + 1} of ${n}`);
+  }
+
+  skip.classList.add("hidden");
+  back.classList.add("hidden");
+  idk.classList.add("hidden");
+  if (phase === "intro") {
+    skip.textContent = "Skip for now";
+    skip.classList.remove("hidden");
+    primary.textContent = "Start";
+  } else if (phase === "questions") {
+    back.classList.toggle("hidden", dg.idx === 0);
+    idk.classList.remove("hidden");
+    primary.textContent = dg.idx === last ? "Finish" : "Next";
+  } else if (phase === "results") {
+    renderDgResults();
+    skip.textContent = "Close";
+    skip.classList.remove("hidden");
+    primary.textContent = "Start learning";
+  } else if (phase === "error") {
+    primary.textContent = "Try again";
+    if (dg.errFrom === "start") {
+      skip.textContent = "Skip for now";
+      skip.classList.remove("hidden");
+    } else {
+      back.classList.remove("hidden");
+    }
+  }
+  if (!focus) return;
+  if (phase === "questions") $("dg-answer").focus();
+  else if (!busyPhase) primary.focus();
+}
+
+function openDiagnostic(slug, topic) {
+  if (!slug) return;
+  if (dg.busy) {
+    if (dg.slug !== slug) return; // a request for another course is pending
+  } else if (dg.slug !== slug || dg.phase !== "questions") {
+    resetDiagnostic(slug, topic);
+  }
+  $("modal-diagnostic").classList.remove("hidden");
+  renderDiagnostic(!dg.busy);
+}
+
+async function dgStart() {
+  if (dg.busy) return;
+  const { slug, token } = dg;
+  setDgError("");
+  dg.phase = "loading";
+  setDgBusy(true);
+  renderDiagnostic();
+  let res;
+  try {
+    res = await api(`/api/courses/${encodeURIComponent(slug)}/diagnostic/start`, { method: "POST", body: "{}" });
+  } catch (err) {
+    if (token !== dg.token) return;
+    setDgBusy(false);
+    dg.phase = "error";
+    dg.errFrom = "start";
+    setDgError(err.message || "Could not prepare your questions.");
+    renderDiagnostic();
+    return;
+  }
+  if (token !== dg.token) return;
+  setDgBusy(false);
+  const qs = Array.isArray(res.questions) ? res.questions.filter((q) => q && q.question) : [];
+  if (!qs.length) {
+    dg.phase = "error";
+    dg.errFrom = "start";
+    setDgError("No questions came back. Try again.");
+    renderDiagnostic();
+    return;
+  }
+  dg.questions = qs;
+  dg.answers = qs.map(() => ({ answer: "", skipped: true }));
+  dg.idx = 0;
+  dg.phase = "questions";
+  renderDiagnostic();
+}
+
+function dgNext() {
+  if (dg.busy || dg.phase !== "questions") return;
+  dgSaveAnswer();
+  if (dg.idx < dg.questions.length - 1) {
+    dg.idx += 1;
+    renderDiagnostic();
+  } else {
+    dgFinish();
+  }
+}
+
+function dgBack() {
+  if (dg.busy) return;
+  if (dg.phase === "error" && dg.errFrom === "finish") {
+    setDgError("");
+    dg.phase = "questions";
+    dg.idx = Math.max(0, dg.questions.length - 1);
+    renderDiagnostic();
+    return;
+  }
+  if (dg.phase !== "questions" || dg.idx <= 0) return;
+  dgSaveAnswer();
+  dg.idx -= 1;
+  renderDiagnostic();
+}
+
+function dgSkipQuestion() {
+  if (dg.busy || dg.phase !== "questions") return;
+  $("dg-answer").value = "";
+  dg.answers[dg.idx] = { answer: "", skipped: true };
+  dgNext();
+}
+
+async function dgFinish() {
+  if (dg.busy) return;
+  const { slug, token } = dg;
+  setDgError("");
+  dg.phase = "evaluating";
+  setDgBusy(true);
+  renderDiagnostic();
+  const answers = dg.questions.map((q, i) => {
+    const a = dg.answers[i] || { answer: "", skipped: true };
+    return {
+      id: q.id,
+      module_no: q.module_no,
+      question: q.question,
+      answer: a.skipped ? "" : a.answer,
+      skipped: Boolean(a.skipped),
+    };
+  });
+  let res;
+  try {
+    res = await api(`/api/courses/${encodeURIComponent(slug)}/diagnostic/finish`, {
+      method: "POST",
+      body: JSON.stringify({ answers }),
+    });
+  } catch (err) {
+    if (token !== dg.token) return;
+    setDgBusy(false);
+    dg.phase = "error";
+    dg.errFrom = "finish";
+    setDgError(err.message || "Could not check your answers.");
+    renderDiagnostic();
+    return;
+  }
+  if (token !== dg.token) return;
+  setDgBusy(false);
+  dg.result = res;
+  dg.phase = "results";
+  if (state.currentCourse?.slug === slug && res.course) {
+    state.currentCourse = res.course;
+    renderCourseStudio();
+  }
+  expandCourses([slug]);
+  renderDiagnostic();
+  try {
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function dgPrimary() {
+  if (dg.busy) return;
+  if (dg.phase === "intro") dgStart();
+  else if (dg.phase === "questions") dgNext();
+  else if (dg.phase === "error") {
+    if (dg.errFrom === "start") dgStart();
+    else dgFinish();
+  } else if (dg.phase === "results") {
+    const first = dg.result?.created?.[0]?.slug;
+    closeModal("modal-diagnostic");
+    if (first) openCourse(first);
+  }
+}
+
+function bindDiagnosticEvents() {
+  $("form-diagnostic").addEventListener("submit", (e) => {
+    e.preventDefault();
+    dgPrimary();
+  });
+  $("btn-dg-skip").addEventListener("click", () => closeModal("modal-diagnostic"));
+  $("btn-dg-back").addEventListener("click", dgBack);
+  $("btn-dg-idk").addEventListener("click", dgSkipQuestion);
+  $("dg-answer").addEventListener("input", dgSaveAnswer);
+  $("dg-answer").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+      e.preventDefault();
+      dgNext();
+    }
+  });
+  $("dg-created").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-dg-open]");
+    if (!btn || dg.busy) return;
+    const slug = btn.dataset.dgOpen;
+    closeModal("modal-diagnostic");
+    openCourse(slug);
+  });
+  $("btn-diagnostic").addEventListener("click", () => {
+    const c = state.currentCourse;
+    if (c) openDiagnostic(c.slug, c.topic);
+  });
+}
+
 function closeMobileSidebar() {
   $("sidebar").classList.remove("open");
   $("sidebar-backdrop").classList.add("hidden");
@@ -1597,7 +1798,7 @@ function bindEvents() {
     closeMobileSidebar();
   });
   $("nav-settings").addEventListener("click", () => {
-    // Inside a course the gear lands on that course's settings (category, tone, parent, delete).
+    // Inside a course the gear lands on that course's settings (tone, parent, delete).
     openSettingsModal(state.currentCourse ? "course" : "ai");
     closeMobileSidebar();
   });
@@ -1615,6 +1816,8 @@ function bindEvents() {
   $("btn-dash-goal").addEventListener("click", () => openCreateModal("goal"));
   $("btn-dash-onboard").addEventListener("click", openOnboardingModal);
   $("btn-export-anki").addEventListener("click", downloadAnkiCsv);
+
+  bindDiagnosticEvents();
 
   // Adaptive Setup stepper
   $("btn-ob-next").addEventListener("click", obNext);
@@ -1790,16 +1993,8 @@ function bindEvents() {
     btn.addEventListener("click", () => setCreateMode(btn.dataset.createMode));
   });
 
-  // Delegated course card / sidebar course / category / habit clicks
+  // Delegated course card / sidebar course / habit clicks
   document.body.addEventListener("click", async (e) => {
-    const toggleCatBtn = e.target.closest("[data-toggle-cat]");
-    if (toggleCatBtn) {
-      const cat = toggleCatBtn.dataset.toggleCat;
-      if (state.collapsedCats.has(cat)) state.collapsedCats.delete(cat);
-      else state.collapsedCats.add(cat);
-      renderSidebarCourses();
-      return;
-    }
     const toggleCourseBtn = e.target.closest("[data-toggle-course]");
     if (toggleCourseBtn) {
       const slug = toggleCourseBtn.dataset.toggleCourse;
@@ -1815,19 +2010,7 @@ function bindEvents() {
     if (addChildBtn) {
       e.stopPropagation();
       closeMobileSidebar();
-      openCreateModal("course", null, addChildBtn.dataset.addChild);
-      return;
-    }
-    const addSubBtn = e.target.closest("[data-add-subcourse]");
-    if (addSubBtn) {
-      e.stopPropagation();
-      openCreateModal("course", addSubBtn.dataset.addSubcourse);
-      return;
-    }
-    const filterCatBtn = e.target.closest("[data-filter-cat]");
-    if (filterCatBtn) {
-      state.selectedCategory = filterCatBtn.dataset.filterCat;
-      renderDashboard();
+      openCreateModal("course", addChildBtn.dataset.addChild);
       return;
     }
     const toggleHabitBtn = e.target.closest("[data-toggle-habit]");
@@ -1929,30 +2112,7 @@ function bindEvents() {
     }
   });
 
-  // Category, Tone & Mastery Goal Change (inside Settings -> Course)
-  const saveCourseCategory = async () => {
-    if (!state.currentCourse) return;
-    const val = $("course-category-input")?.value.trim();
-    if (!val || val === state.currentCourse.category) return;
-    try {
-      state.currentCourse = await api(`/api/courses/${encodeURIComponent(state.currentCourse.slug)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ category: val }),
-      });
-      loadDashboard();
-      showToast(`Moved to category "${val}"`);
-    } catch (err) {
-      showToast(err.message, true);
-    }
-  };
-  $("course-category-input")?.addEventListener("change", saveCourseCategory);
-  $("course-category-input")?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      saveCourseCategory();
-    }
-  });
-
+  // Tone & Mastery Goal Change (inside Settings -> Course)
   $("course-parent-select")?.addEventListener("change", async (e) => {
     const c = state.currentCourse;
     if (!c) return;
@@ -1969,7 +2129,6 @@ function bindEvents() {
       state.currentCourse = updated;
       if (next) expandCourses([next]);
       renderCourseStudio();
-      if ($("course-category-input")) $("course-category-input").value = updated.category || "General";
       await loadDashboard();
       renderSettingsParentSelect();
       const parentTopic = state.dashboard?.courses?.find((x) => x.slug === next)?.topic || next;
@@ -1982,7 +2141,6 @@ function bindEvents() {
     }
   });
 
-  $("nc-parent")?.addEventListener("change", syncCreateParent);
 
   // Card keyboard activation (cards are role="button" articles)
   document.body.addEventListener("keydown", (e) => {
@@ -2081,7 +2239,6 @@ function bindEvents() {
         body: JSON.stringify({
           ...(parentSlug ? { parent: parentSlug } : {}),
           topic: $("nc-topic").value.trim(),
-          category: $("nc-category").value.trim() || "Engineering",
           goal: $("nc-goal").value.trim(),
           target: Number($("nc-target").value) || 80,
           minutes: Number($("nc-minutes").value) || 45,
@@ -2093,10 +2250,10 @@ function bindEvents() {
       closeModal("modal-create");
       $("form-new-course").reset();
       if (parentSlug) expandCourses([parentSlug]);
-      syncCreateParent();
       await loadDashboard();
       showToast(`Course "${res.course.topic}" created (${res.generated_by})`);
-      openCourse(res.course.slug);
+      await openCourse(res.course.slug);
+      if (state.currentCourse?.slug === res.course.slug) openDiagnostic(res.course.slug, res.course.topic);
     } catch (err) {
       showToast(err.message, true);
     } finally {
