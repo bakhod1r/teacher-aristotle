@@ -134,6 +134,27 @@ struct TreeNode {
 struct CourseTree {
     nodes: HashMap<i64, TreeNode>,
     children: HashMap<i64, Vec<i64>>,
+    /// course id -> (answered, total, mode) of the in-progress placement check.
+    diag: HashMap<i64, (i64, i64, String)>,
+}
+
+/// Number of answers that are not skipped and have non-blank text.
+fn count_answered(answers: &Value) -> i64 {
+    answers.as_array().map_or(0, |a| {
+        a.iter()
+            .filter(|x| {
+                !x["skipped"].as_bool().unwrap_or(false) && x["answer"].as_str().is_some_and(|t| !t.trim().is_empty())
+            })
+            .count() as i64
+    })
+}
+
+/// Why a draft update failed.
+#[derive(Debug, PartialEq)]
+pub enum DraftError {
+    NotFound(String),
+    Invalid(String),
+    Db(String),
 }
 
 const MAX_TREE_DEPTH: usize = 32;
@@ -180,7 +201,23 @@ impl CourseTree {
                 nodes.insert(id, TreeNode { slug, topic, target, parent_id, overall, has_modules: !scores.is_empty() });
             }
         }
-        Self { nodes, children }
+        let mut diag = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT course_id, mode, questions, answers FROM diagnostic_drafts")
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+            })
+        {
+            for (cid, mode, q, a) in rows.flatten() {
+                let total = serde_json::from_str::<Value>(&q).ok().and_then(|v| v.as_array().map(Vec::len)).unwrap_or(0);
+                let Ok(av) = serde_json::from_str::<Value>(&a) else { continue };
+                let has_mod = nodes.get(&cid).is_some_and(|n: &TreeNode| n.has_modules);
+                if total == 0 || (mode == "topic") == has_mod || !matches!(mode.as_str(), "topic" | "modules") {
+                    continue;
+                }
+                diag.insert(cid, (count_answered(&av), total as i64, mode));
+            }
+        }
+        Self { nodes, children, diag }
     }
 
     /// Ancestor ids, nearest parent first. Cycle-safe and capped.
@@ -251,7 +288,12 @@ impl CourseTree {
             })
             .collect();
         let parent_slug = node.parent_id.and_then(|p| self.nodes.get(&p)).map(|p| p.slug.clone());
+        let diag_progress = self
+            .diag
+            .get(&id)
+            .map(|(a, t, m)| json!({ "answered": a, "total": t, "mode": m }));
         vec![
+            ("diag_progress".into(), json!(diag_progress)),
             ("parent_slug".into(), json!(parent_slug)),
             ("depth".into(), json!(path.len())),
             ("path".into(), json!(path)),
@@ -323,7 +365,6 @@ impl AristotleDB {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 slug TEXT UNIQUE NOT NULL,
                 topic TEXT NOT NULL,
-                language TEXT DEFAULT 'English',
                 goal TEXT DEFAULT '',
                 goal_id INTEGER REFERENCES goals(id) ON DELETE SET NULL,
                 parent_id INTEGER REFERENCES courses(id) ON DELETE SET NULL,
@@ -379,6 +420,15 @@ impl AristotleDB {
                 term TEXT NOT NULL,
                 meaning TEXT NOT NULL,
                 UNIQUE(course_id, term)
+            );
+
+            CREATE TABLE IF NOT EXISTS diagnostic_drafts (
+                course_id INTEGER PRIMARY KEY REFERENCES courses(id) ON DELETE CASCADE,
+                mode TEXT NOT NULL,
+                questions TEXT NOT NULL,
+                answers TEXT NOT NULL,
+                idx INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS evidence (
@@ -461,6 +511,20 @@ impl AristotleDB {
             && let Err(e) = conn.execute("ALTER TABLE courses DROP COLUMN category", [])
         {
             eprintln!("Warning: could not drop legacy courses.category column: {e}");
+        }
+
+        // Legacy: the stored `language` column was removed (the tutor auto-detects it).
+        let has_language = conn
+            .prepare("PRAGMA table_info(courses)")
+            .and_then(|mut stmt| {
+                let names: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.flatten().collect();
+                Ok(names.iter().any(|n| n == "language"))
+            })
+            .unwrap_or(false);
+        if has_language
+            && let Err(e) = conn.execute("ALTER TABLE courses DROP COLUMN language", [])
+        {
+            eprintln!("Warning: could not drop legacy courses.language column: {e}");
         }
 
         let hcount: i64 = conn
@@ -562,12 +626,11 @@ impl AristotleDB {
             .map(|s| s.to_string())
             .unwrap_or_else(today_iso);
         conn.execute(
-            r#"INSERT INTO courses(slug, topic, language, goal, target, tone, minutes, focus_unit, status, created_at, updated_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?9)"#,
+            r#"INSERT INTO courses(slug, topic, goal, target, tone, minutes, focus_unit, status, created_at, updated_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?8)"#,
             params![
                 slug,
                 data.get("topic").and_then(|v| v.as_str()).unwrap_or(slug),
-                data.get("language").and_then(|v| v.as_str()).unwrap_or("English"),
                 data.get("goal").and_then(|v| v.as_str()).unwrap_or(""),
                 data.get("target").and_then(|v| v.as_i64()).unwrap_or(80),
                 data.get("tone").and_then(|v| v.as_str()).unwrap_or("balanced"),
@@ -678,51 +741,6 @@ impl AristotleDB {
         }))
     }
 
-    pub fn list_goals(&self, courses: &[Value]) -> Vec<Value> {
-        let Ok(conn) = self.conn.lock() else { return vec![] };
-        let mut stmt = match conn.prepare("SELECT id, title, description, target_date, status, created_at FROM goals ORDER BY id DESC") {
-            Ok(s) => s,
-            Err(_) => return vec![],
-        };
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(json!({
-                    "id": r.get::<_, i64>(0)?,
-                    "title": r.get::<_, String>(1)?,
-                    "description": r.get::<_, String>(2)?,
-                    "target_date": r.get::<_, String>(3)?,
-                    "status": r.get::<_, String>(4)?,
-                    "created_at": r.get::<_, String>(5)?,
-                }))
-            })
-            .ok();
-
-        let mut out = Vec::new();
-        if let Some(iter) = rows {
-            for mut g in iter.flatten() {
-                let gid = g["id"].as_i64().unwrap_or(-1);
-                let linked: Vec<&Value> = courses
-                    .iter()
-                    .filter(|c| c.get("goal_id").and_then(|v| v.as_i64()) == Some(gid))
-                    .filter(|c| !c["is_container"].as_bool().unwrap_or(false))
-                    .collect();
-                let count = linked.len();
-                let prog = if count > 0 {
-                    let sum: f64 = linked.iter().map(|c| c["overall"].as_f64().unwrap_or(0.0)).sum();
-                    half_up(sum / count as f64)
-                } else {
-                    0
-                };
-                if let Some(obj) = g.as_object_mut() {
-                    obj.insert("course_count".into(), json!(count));
-                    obj.insert("progress".into(), json!(prog));
-                }
-                out.push(g);
-            }
-        }
-        out
-    }
-
     fn unique_slug_locked(conn: &Connection, base: &str) -> String {
         let clean = slugify(base);
         let mut candidate = clean.clone();
@@ -744,7 +762,6 @@ impl AristotleDB {
     pub fn create_course(
         &self,
         topic: &str,
-        language: &str,
         goal: &str,
         target: i64,
         tone: &str,
@@ -752,7 +769,7 @@ impl AristotleDB {
         goal_id: Option<i64>,
         modules: &[ModuleSeed],
     ) -> Result<Value, String> {
-        self.create_course_in(topic, language, goal, target, tone, minutes, goal_id, None, modules)
+        self.create_course_in(topic, goal, target, tone, minutes, goal_id, None, modules)
     }
 
     /// Looks up the id of a course by slug.
@@ -767,7 +784,6 @@ impl AristotleDB {
     pub fn create_course_in(
         &self,
         topic: &str,
-        language: &str,
         goal: &str,
         target: i64,
         tone: &str,
@@ -783,12 +799,11 @@ impl AristotleDB {
             let final_slug = Self::unique_slug_locked(conn, topic);
             let ts = now_iso();
             conn.execute(
-                r#"INSERT INTO courses(slug, topic, language, goal, goal_id, parent_id, target, tone, minutes, focus_unit, status, created_at, updated_at)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?10, ?6, ?7, ?8, NULL, 'active', ?9, ?9)"#,
+                r#"INSERT INTO courses(slug, topic, goal, goal_id, parent_id, target, tone, minutes, focus_unit, status, created_at, updated_at)
+                   VALUES (?1, ?2, ?3, ?4, ?9, ?5, ?6, ?7, NULL, 'active', ?8, ?8)"#,
                 params![
                     final_slug,
                     topic.trim(),
-                    if language.trim().is_empty() { "English" } else { language.trim() },
                     goal.trim(),
                     goal_id,
                     target.clamp(50, 100),
@@ -886,7 +901,116 @@ impl AristotleDB {
             )
             .map_err(db_err)?;
         }
+        conn.execute("DELETE FROM diagnostic_drafts WHERE course_id = ?1", params![cid])
+            .map_err(db_err)?;
         tx.commit().map_err(db_err)
+    }
+
+    /// Upserts the in-progress placement check: all answers start skipped, idx 0.
+    pub fn save_diag_draft(&self, slug: &str, mode: &str, questions: &Value) -> Result<(), String> {
+        let n = questions.as_array().map_or(0, Vec::len);
+        let answers: Vec<Value> = (0..n).map(|_| json!({ "answer": "", "skipped": true })).collect();
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let cid: i64 = conn
+            .query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+            .map_err(|_| format!("Course not found: {slug}"))?;
+        conn.execute(
+            "INSERT INTO diagnostic_drafts(course_id, mode, questions, answers, idx, updated_at) VALUES (?1, ?2, ?3, ?4, 0, ?5)
+             ON CONFLICT(course_id) DO UPDATE SET mode = ?2, questions = ?3, answers = ?4, idx = 0, updated_at = ?5",
+            params![cid, mode, questions.to_string(), json!(answers).to_string(), now_iso()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The stored draft, or None. Stale drafts (mode no longer matches the course, unparsable, empty) are deleted.
+    /// Returns Err(NotFound) when the course is missing.
+    pub fn get_diag_draft(&self, slug: &str) -> Result<Option<Value>, DraftError> {
+        let conn = self.conn.lock().map_err(|_| DraftError::Db("DB lock poisoned".into()))?;
+        let cid: i64 = conn
+            .query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+            .optional()
+            .map_err(|e| DraftError::Db(e.to_string()))?
+            .ok_or_else(|| DraftError::NotFound("Course not found".into()))?;
+        let row = conn
+            .query_row(
+                "SELECT mode, questions, answers, idx, updated_at FROM diagnostic_drafts WHERE course_id = ?1",
+                params![cid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)),
+            )
+            .optional()
+            .map_err(|e| DraftError::Db(e.to_string()))?;
+        let Some((mode, q, a, idx, ts)) = row else { return Ok(None) };
+        let has_mod: i64 = conn
+            .query_row("SELECT COUNT(*) FROM modules WHERE course_id = ?1", params![cid], |r| r.get(0))
+            .unwrap_or(0);
+        let parsed = serde_json::from_str::<Value>(&q)
+            .ok()
+            .filter(|v| v.as_array().is_some_and(|x| !x.is_empty()))
+            .zip(serde_json::from_str::<Value>(&a).ok().filter(Value::is_array));
+        let valid_mode = (mode == "topic" && has_mod == 0) || (mode == "modules" && has_mod > 0);
+        let Some((qv, av)) = parsed.filter(|_| valid_mode) else {
+            let _ = conn.execute("DELETE FROM diagnostic_drafts WHERE course_id = ?1", params![cid]);
+            return Ok(None);
+        };
+        let total = qv.as_array().map_or(0, Vec::len);
+        Ok(Some(json!({
+            "mode": mode,
+            "questions": qv,
+            "answers": av,
+            "idx": idx.clamp(0, total as i64 - 1),
+            "answered": count_answered(&av),
+            "total": total,
+            "updated_at": ts,
+        })))
+    }
+
+    /// Updates answers and idx of an existing draft. Returns (answered, total).
+    pub fn update_diag_draft(&self, slug: &str, answers: &Value, idx: i64) -> Result<(i64, i64), DraftError> {
+        let conn = self.conn.lock().map_err(|_| DraftError::Db("DB lock poisoned".into()))?;
+        let cid: i64 = conn
+            .query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+            .optional()
+            .map_err(|e| DraftError::Db(e.to_string()))?
+            .ok_or_else(|| DraftError::NotFound("Course not found".into()))?;
+        let q: String = conn
+            .query_row("SELECT questions FROM diagnostic_drafts WHERE course_id = ?1", params![cid], |r| r.get(0))
+            .optional()
+            .map_err(|e| DraftError::Db(e.to_string()))?
+            .ok_or_else(|| DraftError::NotFound("No draft for this course".into()))?;
+        let total = serde_json::from_str::<Value>(&q).ok().and_then(|v| v.as_array().map(Vec::len)).unwrap_or(0);
+        let arr = answers
+            .as_array()
+            .filter(|a| a.len() == total && total > 0)
+            .ok_or_else(|| DraftError::Invalid(format!("answers must be a list of exactly {total} items")))?;
+        let clean: Vec<Value> = arr
+            .iter()
+            .map(|x| {
+                let text = crate::ai::truncate_chars(x["answer"].as_str().unwrap_or(""), 4000);
+                json!({ "answer": text, "skipped": x["skipped"].as_bool().unwrap_or(false) })
+            })
+            .collect();
+        let clean = Value::Array(clean);
+        conn.execute(
+            "UPDATE diagnostic_drafts SET answers = ?1, idx = ?2, updated_at = ?3 WHERE course_id = ?4",
+            params![clean.to_string(), idx.clamp(0, total as i64 - 1), now_iso(), cid],
+        )
+        .map_err(|e| DraftError::Db(e.to_string()))?;
+        Ok((count_answered(&clean), total as i64))
+    }
+
+    /// Idempotent. Returns false when the course does not exist.
+    pub fn delete_diag_draft(&self, slug: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute(
+            "DELETE FROM diagnostic_drafts WHERE course_id = (SELECT id FROM courses WHERE slug = ?1)",
+            params![slug],
+        )
+        .map_err(|e| e.to_string())?;
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
     }
 
     /// Topics of the direct children of a course.
@@ -959,7 +1083,7 @@ impl AristotleDB {
 
         let (cid, mut course_map) = conn
             .query_row(
-                r#"SELECT id, slug, topic, language, goal, goal_id, target, tone, minutes, focus_unit, status, created_at, updated_at, parent_id
+                r#"SELECT id, slug, topic, goal, goal_id, target, tone, minutes, focus_unit, status, created_at, updated_at, parent_id
                    FROM courses WHERE slug = ?1"#,
                 params![slug],
                 |r| {
@@ -968,17 +1092,16 @@ impl AristotleDB {
                         "id": id,
                         "slug": r.get::<_, String>(1)?,
                         "topic": r.get::<_, String>(2)?,
-                        "language": r.get::<_, String>(3)?,
-                        "goal": r.get::<_, String>(4)?,
-                        "goal_id": r.get::<_, Option<i64>>(5)?,
-                        "target": r.get::<_, i64>(6)?,
-                        "tone": r.get::<_, String>(7)?,
-                        "minutes": r.get::<_, i64>(8)?,
-                        "focus_unit": r.get::<_, Option<String>>(9)?,
-                        "status": r.get::<_, String>(10)?,
-                        "created_at": r.get::<_, String>(11)?,
-                        "updated_at": r.get::<_, String>(12)?,
-                        "parent_id": r.get::<_, Option<i64>>(13)?,
+                        "goal": r.get::<_, String>(3)?,
+                        "goal_id": r.get::<_, Option<i64>>(4)?,
+                        "target": r.get::<_, i64>(5)?,
+                        "tone": r.get::<_, String>(6)?,
+                        "minutes": r.get::<_, i64>(7)?,
+                        "focus_unit": r.get::<_, Option<String>>(8)?,
+                        "status": r.get::<_, String>(9)?,
+                        "created_at": r.get::<_, String>(10)?,
+                        "updated_at": r.get::<_, String>(11)?,
+                        "parent_id": r.get::<_, Option<i64>>(12)?,
                     });
                     Ok((id, obj))
                 },
@@ -1301,14 +1424,12 @@ impl AristotleDB {
         self.get_course_detail(slug).ok_or_else(|| "Course not found".into())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn update_course_settings(
         &self,
         slug: &str,
         tone: Option<&str>,
         target: Option<i64>,
         minutes: Option<i64>,
-        language: Option<&str>,
         parent: Option<&str>,
     ) -> Result<Value, String> {
         {
@@ -1346,10 +1467,6 @@ impl AristotleDB {
             if let Some(m) = minutes {
                 let _ = conn.execute("UPDATE courses SET minutes = ?1 WHERE id = ?2", params![m.clamp(5, 240), cid]);
             }
-            if let Some(lang) = language
-                && !lang.trim().is_empty() {
-                    let _ = conn.execute("UPDATE courses SET language = ?1 WHERE id = ?2", params![lang.trim(), cid]);
-                }
             let _ = conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![now_iso(), cid]);
         }
         self.get_course_detail(slug).ok_or_else(|| "Course not found".into())
@@ -1876,7 +1993,6 @@ impl AristotleDB {
 
     pub fn get_dashboard(&self) -> Value {
         let courses = self.list_courses();
-        let goals = self.list_goals(&courses);
         let habits = self.list_habits();
         let pomodoro = self.get_pomodoro_stats();
 
@@ -1909,7 +2025,6 @@ impl AristotleDB {
                 "open_gaps": open_gaps,
                 "terms_learned": terms_learned,
             },
-            "goals": goals,
             "courses": courses,
             "habits": habits,
             "pomodoro": pomodoro,
@@ -1962,13 +2077,112 @@ mod tests {
         AristotleDB::open(Some(p)).unwrap()
     }
 
+    fn seed_empty(db: &AristotleDB) -> String {
+        db.create_course("Draft Topic", "", 80, "balanced", 45, None, &[]).unwrap()["slug"].as_str().unwrap().to_string()
+    }
+
+    fn qs(n: usize) -> Value {
+        json!((0..n).map(|i| json!({ "id": i + 1, "module_no": 0, "question": format!("q{i}") })).collect::<Vec<_>>())
+    }
+
+    fn one_module() -> Vec<ModuleSeed> {
+        vec![ModuleSeed { name: "M".into(), diag: Some(10), units: vec![UnitSeed { name: "U".into(), score: None }] }]
+    }
+
+    #[test]
+    fn draft_upsert_and_get() {
+        let db = temp_db();
+        let slug = seed_empty(&db);
+        assert_eq!(db.get_diag_draft(&slug).unwrap(), None);
+        db.save_diag_draft(&slug, "topic", &qs(3)).unwrap();
+        let d = db.get_diag_draft(&slug).unwrap().unwrap();
+        assert_eq!(d["mode"], "topic");
+        assert_eq!(d["total"], 3);
+        assert_eq!(d["answered"], 0);
+        assert_eq!(d["idx"], 0);
+        assert_eq!(d["answers"][0], json!({ "answer": "", "skipped": true }));
+        db.save_diag_draft(&slug, "topic", &qs(2)).unwrap();
+        assert_eq!(db.get_diag_draft(&slug).unwrap().unwrap()["total"], 2);
+        assert!(matches!(db.get_diag_draft("nope"), Err(DraftError::NotFound(_))));
+    }
+
+    #[test]
+    fn draft_update_validates_length_and_clamps() {
+        let db = temp_db();
+        let slug = seed_empty(&db);
+        assert!(matches!(db.update_diag_draft(&slug, &json!([]), 0), Err(DraftError::NotFound(_))));
+        db.save_diag_draft(&slug, "topic", &qs(2)).unwrap();
+        assert!(matches!(db.update_diag_draft(&slug, &json!([{"answer":"a","skipped":false}]), 0), Err(DraftError::Invalid(_))));
+        let long = "x".repeat(5000);
+        let a = json!([{"answer": long, "skipped": false}, {"answer": "", "skipped": true}]);
+        assert_eq!(db.update_diag_draft(&slug, &a, 99).unwrap(), (1, 2));
+        let d = db.get_diag_draft(&slug).unwrap().unwrap();
+        assert_eq!(d["idx"], 1);
+        assert_eq!(d["answers"][0]["answer"].as_str().unwrap().chars().count(), 4000);
+    }
+
+    #[test]
+    fn draft_answered_count() {
+        let db = temp_db();
+        let slug = seed_empty(&db);
+        db.save_diag_draft(&slug, "topic", &qs(4)).unwrap();
+        let a = json!([
+            {"answer":"yes","skipped":false},
+            {"answer":"   ","skipped":false},
+            {"answer":"typed","skipped":true},
+            {"answer":"ok","skipped":false}
+        ]);
+        assert_eq!(db.update_diag_draft(&slug, &a, 2).unwrap(), (2, 4));
+        assert_eq!(db.get_diag_draft(&slug).unwrap().unwrap()["answered"], 2);
+    }
+
+    #[test]
+    fn draft_removed_on_course_delete_and_explicit_delete() {
+        let db = temp_db();
+        let slug = seed_empty(&db);
+        db.save_diag_draft(&slug, "topic", &qs(1)).unwrap();
+        assert!(db.delete_diag_draft(&slug).unwrap());
+        assert!(db.delete_diag_draft(&slug).unwrap());
+        assert_eq!(db.get_diag_draft(&slug).unwrap(), None);
+        assert!(!db.delete_diag_draft("nope").unwrap());
+        db.save_diag_draft(&slug, "topic", &qs(1)).unwrap();
+        assert!(db.delete_course(&slug).unwrap());
+        let n: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM diagnostic_drafts", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn draft_removed_by_add_outline_and_stale_mode() {
+        let db = temp_db();
+        let slug = seed_empty(&db);
+        db.save_diag_draft(&slug, "topic", &qs(1)).unwrap();
+        db.add_outline(&slug, &one_module(), &[]).unwrap();
+        let n: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM diagnostic_drafts", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        // stale: topic draft on a course with modules
+        db.save_diag_draft(&slug, "topic", &qs(1)).unwrap();
+        assert_eq!(db.get_diag_draft(&slug).unwrap(), None);
+    }
+
+    #[test]
+    fn diag_progress_in_detail_and_list() {
+        let db = temp_db();
+        let slug = seed_empty(&db);
+        assert!(db.get_course_detail(&slug).unwrap()["diag_progress"].is_null());
+        db.save_diag_draft(&slug, "topic", &qs(3)).unwrap();
+        db.update_diag_draft(&slug, &json!([{"answer":"a","skipped":false},{"answer":"","skipped":true},{"answer":"","skipped":true}]), 0).unwrap();
+        let want = json!({ "answered": 1, "total": 3, "mode": "topic" });
+        assert_eq!(db.get_course_detail(&slug).unwrap()["diag_progress"], want);
+        let list = db.list_courses();
+        assert_eq!(list[0]["diag_progress"], want);
+    }
+
     #[test]
     fn test_scoring_caps_and_gaps() {
         let db = temp_db();
         let c = db
             .create_course(
                 "Rust Async",
-                "English",
                 "Backend",
                 80,
                 "balanced",
@@ -2002,7 +2216,7 @@ mod tests {
     fn one_unit_course(db: &AristotleDB, score: i64) -> String {
         let c = db
             .create_course(
-                "Gap Test", "English", "", 80, "balanced", 45, None,
+                "Gap Test", "", 80, "balanced", 45, None,
                 &[ModuleSeed {
                     name: "M".into(),
                     diag: Some(score),
@@ -2063,8 +2277,8 @@ mod tests {
         assert_eq!(slugify("Квантовая Механика"), "квантовая-механика");
         assert_eq!(slugify("  !!! "), "course");
         let db = temp_db();
-        let a = db.create_course("Алгебра", "Russian", "", 80, "balanced", 45, None, &[]).unwrap();
-        let b = db.create_course("Геометрия", "Russian", "", 80, "balanced", 45, None, &[]).unwrap();
+        let a = db.create_course("Алгебра", "", 80, "balanced", 45, None, &[]).unwrap();
+        let b = db.create_course("Геометрия", "", 80, "balanced", 45, None, &[]).unwrap();
         assert_eq!(a["slug"].as_str().unwrap(), "алгебра");
         assert_eq!(b["slug"].as_str().unwrap(), "геометрия");
     }
@@ -2148,7 +2362,7 @@ mod tests {
     fn test_activity_and_export_db() {
         let db = temp_db();
         let c = db
-            .create_course("T", "English", "", 80, "balanced", 45, None, &[ModuleSeed {
+            .create_course("T", "", 80, "balanced", 45, None, &[ModuleSeed {
                 name: "M".into(),
                 diag: Some(50),
                 units: vec![UnitSeed { name: "U".into(), score: Some(50) }],
@@ -2178,7 +2392,7 @@ mod tests {
                 }]
             })
             .unwrap_or_default();
-        db.create_course_in(topic, "English", "", 80, "balanced", 45, None, parent, &mods)
+        db.create_course_in(topic, "", 80, "balanced", 45, None, parent, &mods)
             .unwrap()
     }
 
@@ -2223,7 +2437,7 @@ mod tests {
         let r = mk(&db, "Root", None, Some(50));
         let a = mk(&db, "Kid", r["id"].as_i64(), Some(50));
         let _g = mk(&db, "Grand", a["id"].as_i64(), Some(50));
-        let set = |slug: &str, p: &str| db.update_course_settings(slug, None, None, None, None, Some(p));
+        let set = |slug: &str, p: &str| db.update_course_settings(slug, None, None, None, Some(p));
         assert!(set("root", "root").unwrap_err().contains("own parent"));
         assert!(set("root", "grand").unwrap_err().contains("descendants"));
         assert!(set("root", "nope").unwrap_err().contains("not found"));
@@ -2304,7 +2518,6 @@ mod tests {
         assert!(!has_cat(&p));
         let c = db.get_course_detail("old").unwrap();
         assert_eq!(c["topic"], "Old");
-        assert_eq!(c["language"], "French");
         assert_eq!(c["goal"], "g");
         assert_eq!(c["target"], 90);
         assert_eq!(c["tone"], "strict");
@@ -2320,13 +2533,52 @@ mod tests {
     }
 
     #[test]
+    fn test_migration_drops_language_column() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let p = std::env::temp_dir().join(format!("aristotle_miglang_{}_{nanos}.db", std::process::id()));
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(
+                "CREATE TABLE goals (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT DEFAULT '', target_date TEXT DEFAULT '', status TEXT DEFAULT 'active', created_at TEXT NOT NULL);
+                 CREATE TABLE courses (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT UNIQUE NOT NULL, topic TEXT NOT NULL, category TEXT DEFAULT 'General', language TEXT DEFAULT 'English', goal TEXT DEFAULT '', goal_id INTEGER REFERENCES goals(id) ON DELETE SET NULL, parent_id INTEGER REFERENCES courses(id) ON DELETE SET NULL, target INTEGER DEFAULT 80, tone TEXT DEFAULT 'balanced', minutes INTEGER DEFAULT 45, focus_unit TEXT DEFAULT NULL, status TEXT DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 INSERT INTO courses(slug, topic, category, language, goal, target, tone, minutes, created_at, updated_at) VALUES ('old', 'Old', 'Legacy', 'French', 'g', 90, 'strict', 30, 'x', 'x');",
+            )
+            .unwrap();
+        }
+        let cols = |p: &PathBuf| -> Vec<String> {
+            let c = Connection::open(p).unwrap();
+            let mut st = c.prepare("PRAGMA table_info(courses)").unwrap();
+            st.query_map([], |r| r.get::<_, String>(1)).unwrap().flatten().collect()
+        };
+        assert!(cols(&p).iter().any(|n| n == "language"));
+        let db = AristotleDB::open(Some(p.clone())).unwrap();
+        let after = cols(&p);
+        assert!(!after.iter().any(|n| n == "language" || n == "category"));
+        let c = db.get_course_detail("old").unwrap();
+        assert_eq!(c["topic"], "Old");
+        assert_eq!(c["goal"], "g");
+        assert_eq!(c["target"], 90);
+        assert_eq!(c["tone"], "strict");
+        assert_eq!(c["minutes"], 30);
+        assert!(c.get("language").is_none());
+        let n = mk(&db, "Fresh", c["id"].as_i64(), Some(10));
+        assert_eq!(n["parent_slug"], "old");
+        assert!(n.get("language").is_none());
+        drop(db);
+        let db = AristotleDB::open(Some(p.clone())).unwrap();
+        assert_eq!(cols(&p), after);
+        assert_eq!(db.get_course_detail("old").unwrap()["topic"], "Old");
+        assert!(db.get_course_detail("fresh").is_some());
+    }
+
+    #[test]
     fn test_apply_placement_and_subcourses() {
         let db = temp_db();
         let mods = vec![
             ModuleSeed { name: "M1".into(), diag: Some(10), units: vec![UnitSeed { name: "U1".into(), score: Some(95) }, UnitSeed { name: "U2".into(), score: Some(20) }] },
             ModuleSeed { name: "M2".into(), diag: None, units: vec![] },
         ];
-        let c = db.create_course_in("Root", "English", "", 80, "balanced", 45, None, None, &mods).unwrap();
+        let c = db.create_course_in("Root", "", 80, "balanced", 45, None, None, &mods).unwrap();
         let slug = c["slug"].as_str().unwrap();
         db.apply_placement(slug, &[(1, 120), (2, 35)]).unwrap();
         let d = db.get_course_detail(slug).unwrap();
@@ -2346,7 +2598,7 @@ mod tests {
         for run in 0..2 {
             let existing = db.child_topics(pid);
             if !crate::ai::topic_exists(&existing, " FIX m2 ") {
-                db.create_course_in("Fix M2", "English", "Close the gap: x", 80, "balanced", 45, None, Some(pid), &crate::ai::fallback_course_modules("M2")).unwrap();
+                db.create_course_in("Fix M2", "Close the gap: x", 80, "balanced", 45, None, Some(pid), &crate::ai::fallback_course_modules("M2")).unwrap();
             } else {
                 assert_eq!(run, 1);
             }
@@ -2362,7 +2614,7 @@ mod tests {
         let parent = mk(&db, "Parent", None, None);
         let pid = parent["id"].as_i64().unwrap();
         let c = db
-            .create_course_in("Kid", "English", "g", 80, "balanced", 45, None, Some(pid), &[])
+            .create_course_in("Kid", "g", 80, "balanced", 45, None, Some(pid), &[])
             .unwrap();
         let slug = c["slug"].as_str().unwrap();
         let u = |n: &str, s: i64| UnitSeed { name: n.into(), score: Some(s) };

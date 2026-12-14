@@ -41,14 +41,6 @@
         </div>
       </div>
 
-      <button id="btn-new-course" class="btn btn-primary btn-full" type="button">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <line x1="12" y1="5" x2="12" y2="19"></line>
-          <line x1="5" y1="12" x2="19" y2="12"></line>
-        </svg>
-        <span>New Course / Goal</span>
-      </button>
-
       <nav class="nav-group" aria-label="Views">
         <button id="nav-dashboard" class="nav-item active" type="button" data-view="dashboard">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -127,14 +119,6 @@
                 <path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"></path>
               </svg>
               <span>Adaptive Setup</span>
-            </button>
-            <button id="btn-dash-goal" class="btn btn-secondary" type="button">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                <circle cx="12" cy="12" r="10"></circle>
-                <circle cx="12" cy="12" r="6"></circle>
-                <circle cx="12" cy="12" r="2"></circle>
-              </svg>
-              <span>Generate From Goal</span>
             </button>
             <button id="btn-dash-course" class="btn btn-primary" type="button">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
@@ -234,7 +218,6 @@
               <div class="pomo-actions">
                 <button id="btn-pomo-toggle" class="btn btn-primary" type="button">Start Focus</button>
                 <button id="btn-pomo-reset" class="btn btn-secondary" type="button">Reset</button>
-                <button id="btn-pomo-complete" class="btn btn-ghost btn-sm" type="button" title="Log 1 completed Pomodoro to SQLite">+1 Log</button>
               </div>
             </div>
           </div>
@@ -277,14 +260,6 @@
           </div>
         </div>
 
-        <!-- Learning Goals / Roadmaps -->
-        <div id="goals-section" class="section-block hidden">
-          <div class="section-header">
-            <h2>Active Goals &amp; Generated Roadmaps</h2>
-          </div>
-          <div id="goals-grid" class="goals-grid"></div>
-        </div>
-
         <!-- Course grid (root courses) -->
         <div class="section-block">
           <div class="section-header">
@@ -325,6 +300,7 @@
               </svg>
               <span id="btn-diagnostic-label">Placement check</span>
             </button>
+            <span id="diagnostic-progress" class="dg-progress-hint hidden" aria-live="polite"></span>
             <span class="pomo-pill-wrap">
               <button id="btn-studio-pomo" class="toggle-pill pomo-pill" type="button" aria-pressed="false" aria-label="Start 25 minute focus timer">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -342,15 +318,6 @@
                 </svg>
               </button>
             </span>
-            <button id="btn-focus-toggle" class="toggle-pill" type="button" aria-pressed="false" title="Toggle Distraction-Free Focus Mode">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M8 3H5a2 2 0 0 0-2 2v3"></path>
-                <path d="M21 8V5a2 2 0 0 0-2-2h-3"></path>
-                <path d="M3 16v3a2 2 0 0 0 2 2h3"></path>
-                <path d="M16 21h3a2 2 0 0 0 2-2v-3"></path>
-              </svg>
-              <span>Focus</span>
-            </button>
           </div>
         </div>
 
@@ -565,9 +532,9 @@
         </div>
 
         <div class="ob-step hidden" data-dg-state="questions">
-          <div class="ob-progress" id="dg-dots" role="img" aria-label="Question 1 of 1"></div>
+          <div class="ob-progress" id="dg-dots" role="group" aria-label="Question 1 of 1"></div>
           <div class="dg-qhead">
-            <span id="dg-count" class="dg-count" aria-live="polite"></span>
+            <span class="dg-counts"><span id="dg-count" class="dg-count" aria-live="polite"></span><span id="dg-progress" class="dg-progress"></span></span>
             <span id="dg-module" class="badge badge-violet"></span>
           </div>
           <div id="dg-question" class="dg-question msg-body"></div>
@@ -602,6 +569,7 @@
         <p id="dg-error" class="ob-error hidden" role="alert"></p>
 
         <div class="modal-footer">
+          <button id="btn-dg-restart" class="btn btn-ghost hidden" type="button">Start over</button>
           <button id="btn-dg-skip" class="btn btn-ghost" type="button">Skip for now</button>
           <button id="btn-dg-back" class="btn btn-ghost hidden" type="button">Back</button>
           <button id="btn-dg-idk" class="btn btn-ghost hidden" type="button">I don't know</button>
@@ -615,40 +583,13 @@
   <div id="modal-create" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-create-title">
     <div class="modal">
       <div class="modal-header">
-        <h2 id="modal-create-title">Create Learning Plan</h2>
+        <h2 id="modal-create-title">New Course</h2>
         <button class="icon-btn modal-close" type="button" data-close="modal-create" aria-label="Close">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <line x1="18" y1="6" x2="6" y2="18"></line>
             <line x1="6" y1="6" x2="18" y2="18"></line>
           </svg>
         </button>
-      </div>
-
-      <div class="modal-tabs" role="tablist">
-        <button id="create-tab-course" class="tab active" type="button" data-create-mode="course">Single Course</button>
-        <button id="create-tab-goal" class="tab" type="button" data-create-mode="goal">General Goal (Auto-Generate Courses)</button>
-      </div>
-
-      <!-- AI Provider & Model for Plan Generation (General Goal tab only; a single course is created empty) -->
-      <div id="create-plan-fields" class="field-row hidden" style="margin-bottom: 14px;">
-        <div class="field">
-          <label for="create-provider-select" class="label-with-tip">
-            <span>Planning Provider</span>
-            <span class="tip-badge" tabindex="0" data-tip="Builds the course outline. Starts from your Planning model in Settings; change it here for this plan only.">?</span>
-          </label>
-          <select id="create-provider-select">
-            <option value="gemini">Gemini API</option>
-            <option value="claude-cli">Claude (Local CLI)</option>
-            <option value="claude-api">Claude API</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="create-model-select" class="label-with-tip">
-            <span>Planning Model</span>
-            <span class="tip-badge" tabindex="0" data-tip="Fast models (Flash / Sonnet) are great for daily drills; Pro / Opus are best for deep architecture topics.">?</span>
-          </label>
-          <select id="create-model-select"></select>
-        </div>
       </div>
 
       <!-- Single Course Form -->
@@ -671,73 +612,12 @@
           </label>
           <input id="nc-goal" type="text" placeholder="e.g. System design interview & production debugging" />
         </div>
-        <div class="field-row">
-          <div class="field">
-            <label for="nc-target" class="label-with-tip">
-              <span>Mastery Goal</span>
-              <span class="tip-badge" tabindex="0" data-tip="How deeply you want to master this topic. Sets the target line on your progress bar (80% = work & interview ready).">?</span>
-            </label>
-            <select id="nc-target">
-              <option value="70">Solid Overview (70%)</option>
-              <option value="80" selected>Independent · Work &amp; Interview (80%)</option>
-              <option value="90">Deep Mastery · Edge Cases (90%)</option>
-              <option value="95">Expert · Can Teach Others (95%)</option>
-            </select>
-            <span class="field-hint" id="nc-target-hint">Level 4: solve real problems without hints.</span>
-          </div>
-          <div class="field">
-            <label for="nc-minutes" class="label-with-tip">
-              <span>Session Length</span>
-              <span class="tip-badge" tabindex="0" data-tip="Default focus timer budget per study session. The tutor paces units to fit your clock.">?</span>
-            </label>
-            <select id="nc-minutes">
-              <option value="15">Quick Sprint (15 min)</option>
-              <option value="25" selected>Pomodoro Focus (25 min)</option>
-              <option value="90">Deep Work Block (90 min)</option>
-            </select>
-            <span class="field-hint">Timer warns you at 5 min remaining.</span>
-          </div>
-        </div>
         <div class="modal-footer">
           <button class="btn btn-ghost" type="button" data-close="modal-create">Cancel</button>
           <button id="btn-submit-course" class="btn btn-primary" type="submit">Create Course</button>
         </div>
       </form>
 
-      <!-- General Goal Form -->
-      <form id="form-new-goal" class="modal-form hidden">
-        <p class="helper-text">Describe a broad career or study goal. AI will automatically design 3–5 structured courses with modules and starter units, and track your combined progress.</p>
-        <div class="field">
-          <label for="ng-title">General Goal</label>
-          <input id="ng-title" type="text" placeholder="e.g. Become a Senior Distributed Systems Engineer" required />
-        </div>
-        <div class="field">
-          <label for="ng-desc">Context / Focus Areas (optional)</label>
-          <textarea id="ng-desc" rows="3" placeholder="e.g. Preparing for Senior Backend interviews in 3 months, strong in Python, want deeper databases, caching, and system design."></textarea>
-        </div>
-        <div class="field-row">
-          <div class="field">
-            <label for="ng-target" class="label-with-tip">
-              <span>Mastery Goal</span>
-              <span class="tip-badge" tabindex="0" data-tip="Applied to all generated courses in this roadmap.">?</span>
-            </label>
-            <select id="ng-target">
-              <option value="70">Solid Overview (70%)</option>
-              <option value="80" selected>Independent · Work &amp; Interview (80%)</option>
-              <option value="90">Deep Mastery (90%)</option>
-              <option value="95">Expert · Teach Others (95%)</option>
-            </select>
-          </div>
-        </div>
-        <div class="field">
-          <label for="ng-date">Target Date (optional)</label>
-          <input id="ng-date" type="date" />
-        </div>
-        <div class="modal-footer">
-          <button class="btn btn-ghost" type="button" data-close="modal-create">Cancel</button>
-          <button id="btn-submit-goal" class="btn btn-primary" type="submit">Auto-Generate Courses</button>
-        </div>
-      </form>
     </div>
   </div>
 
@@ -882,6 +762,18 @@
               <option value="90">Deep Mastery · Edge Cases (90%)</option>
               <option value="95">Expert · Can Teach Others (95%)</option>
             </select>
+          </div>
+
+          <div class="field">
+            <label for="course-minutes-select">Session length</label>
+            <select id="course-minutes-select">
+              <option value="15">15 min</option>
+              <option value="25">25 min</option>
+              <option value="45">45 min</option>
+              <option value="60">60 min</option>
+              <option value="90">90 min</option>
+            </select>
+            <span class="field-hint">Default focus timer for this course.</span>
           </div>
 
           <div class="danger-zone">

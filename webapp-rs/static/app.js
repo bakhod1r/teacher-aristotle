@@ -358,13 +358,6 @@ function setFocusMode(enabled) {
   state.focusMode = Boolean(enabled);
   document.body.classList.toggle("focus-mode", state.focusMode);
   prefs.set("focus", state.focusMode);
-  const btn = $("btn-focus-toggle");
-  if (btn) {
-    btn.classList.toggle("active", state.focusMode);
-    btn.setAttribute("aria-pressed", state.focusMode ? "true" : "false");
-    const label = btn.querySelector("span");
-    if (label) label.textContent = state.focusMode ? "Exit Focus" : "Focus";
-  }
   $("rs-focus")?.setAttribute("aria-checked", state.focusMode ? "true" : "false");
 }
 
@@ -991,7 +984,7 @@ function renderSidebarCourses() {
   const activeSlug = state.currentCourse?.slug;
 
   if (!courses.length) {
-    $("sidebar-courses").innerHTML = `<div style="padding: 8px; font-size: 12.5px; color: var(--color-muted-foreground);">No courses yet. Click + New Course.</div>`;
+    $("sidebar-courses").innerHTML = `<div style="padding: 8px; font-size: 12.5px; color: var(--color-muted-foreground);">No courses yet. Click New course.</div>`;
     return;
   }
 
@@ -1017,6 +1010,7 @@ function renderSidebarCourses() {
           <button class="sidebar-course-item ${c.slug === activeSlug ? "active" : ""}" type="button" data-open-course="${escapeHtml(c.slug)}" title="${name}">
             <div class="sidebar-course-top">
               <span class="sidebar-course-name">${name}</span>
+              ${c.diag_progress ? `<span class="sidebar-course-diag" title="Level check in progress">${Number(c.diag_progress.answered) || 0}/${Number(c.diag_progress.total) || 0}</span>` : ""}
               ${c.needs_outline ? `<span class="sidebar-course-noout">No outline</span>` : `<span class="sidebar-course-pct">${pct}%</span>`}
             </div>
             <div class="sidebar-course-bar" aria-hidden="true">
@@ -1039,7 +1033,7 @@ function renderSidebarCourses() {
 function renderDashboard() {
   const d = state.dashboard;
   if (!d) return;
-  const { stats, goals, courses } = d;
+  const { stats, courses } = d;
 
   // KPI Ring
   const circumference = 2 * Math.PI * 26;
@@ -1054,32 +1048,6 @@ function renderDashboard() {
   renderPomodoroStats(d.pomodoro);
   renderHabits(d.habits || []);
 
-  // Goals Section
-  const goalsSec = $("goals-section");
-  if (goals && goals.length) {
-    goalsSec.classList.remove("hidden");
-    $("goals-grid").innerHTML = goals
-      .map(
-        (g) => `
-        <div class="goal-card">
-          <div class="goal-card-top">
-            <div>
-              <div class="goal-title">${escapeHtml(g.title)}</div>
-              <div class="badge badge-violet" style="margin-top:4px;">${g.course_count} course${g.course_count === 1 ? "" : "s"}</div>
-            </div>
-            <div class="course-big-pct">${g.progress}%</div>
-          </div>
-          ${g.description ? `<p class="goal-desc">${escapeHtml(g.description)}</p>` : ""}
-          <div class="progress-track">
-            <div class="progress-fill" style="width:${g.progress}%"></div>
-          </div>
-        </div>`
-      )
-      .join("");
-  } else {
-    goalsSec.classList.add("hidden");
-  }
-
   // Courses grid: root courses only (sub-courses nest inside cards)
   if (!courses.length) {
     $("courses-grid").innerHTML = `
@@ -1092,7 +1060,7 @@ function renderDashboard() {
         </div>
       </div>`;
     $("btn-empty-onboard")?.addEventListener("click", openOnboardingModal);
-    $("btn-empty-new")?.addEventListener("click", () => openCreateModal("course"));
+    $("btn-empty-new")?.addEventListener("click", () => openCreateModal());
     return;
   }
 
@@ -1130,7 +1098,8 @@ function renderDashboard() {
     const noOutlineHtml = `
           <div class="course-noutline">
             <p>No outline yet. A short level check builds it for your level.</p>
-            <button class="btn btn-secondary btn-sm" type="button" data-check-level="${escapeHtml(c.slug)}">Check my level</button>
+            <button class="btn btn-secondary btn-sm" type="button" data-check-level="${escapeHtml(c.slug)}">${c.diag_progress ? "Continue level check" : "Check my level"}</button>
+            ${c.diag_progress ? `<span class="dg-progress-hint">${escapeHtml(dgProgressText(c.diag_progress))}</span>` : ""}
           </div>`;
     const modsHtml = isContainer || noOutline
       ? ""
@@ -1215,7 +1184,12 @@ function renderCourseStudio() {
     : `Target ${c.target}% · Focus: ${c.focus_unit || "Not set"}${c.goal ? " · " + c.goal : ""}`;
   $("course-tone-select").value = c.tone || "balanced";
   $("btn-diagnostic").classList.toggle("hidden", Boolean(c.is_container) || !(c.needs_outline || (c.modules || []).length));
-  $("btn-diagnostic-label").textContent = c.needs_outline ? "Level check" : "Placement check";
+  const dp = c.diag_progress;
+  const baseLabel = c.needs_outline ? "Level check" : "Placement check";
+  $("btn-diagnostic-label").textContent = dp ? `Continue ${baseLabel.toLowerCase()}` : baseLabel;
+  const dpHint = $("diagnostic-progress");
+  dpHint.textContent = dp ? dgProgressText(dp) : "";
+  dpHint.classList.toggle("hidden", !dp);
 
   renderChatMessages();
   syncChatLock();
@@ -1324,8 +1298,9 @@ function outlineActionsHtml(c, cls) {
   const slug = escapeHtml(c.slug);
   const busy = state.outlineBusy.has(c.slug);
   return `<div class="${cls}">
-    <button class="btn btn-primary btn-sm" type="button" data-check-level="${slug}"${busy ? " disabled" : ""}>Check my level</button>
+    <button class="btn btn-primary btn-sm" type="button" data-check-level="${slug}"${busy ? " disabled" : ""}>${c.diag_progress ? "Continue level check" : "Check my level"}</button>
     <button class="btn btn-secondary btn-sm" type="button" data-build-outline="${slug}"${busy ? ` disabled aria-busy="true"` : ""}>${busy ? "Building your course…" : "Build without a check"}</button>
+    ${c.diag_progress ? `<span class="dg-progress-hint">${escapeHtml(dgProgressText(c.diag_progress))}</span>` : ""}
   </div>`;
 }
 
@@ -1738,26 +1713,9 @@ async function sendChatMessage(text) {
 
 // ---------- Modals ----------
 
-function openCreateModal(mode = "course", presetParentSlug = null) {
+function openCreateModal(presetParentSlug = null) {
   $("modal-create").classList.remove("hidden");
-  setCreateMode(mode);
   populateParentSelect($("nc-parent"), { selected: presetParentSlug || "" });
-  if (state.providers) {
-    const plan = state.providers.roles?.plan;
-    const prov = plan?.provider || state.providers.active_provider;
-    $("create-provider-select").value = prov;
-    populateModelSelect($("create-model-select"), prov, plan?.model);
-  }
-}
-
-function setCreateMode(mode) {
-  const isCourse = mode === "course";
-  $("create-tab-course").classList.toggle("active", isCourse);
-  $("create-tab-goal").classList.toggle("active", !isCourse);
-  $("form-new-course").classList.toggle("hidden", !isCourse);
-  $("form-new-goal").classList.toggle("hidden", isCourse);
-  // Planning model only matters when the backend generates (General Goal); a single course is created empty.
-  $("create-plan-fields").classList.toggle("hidden", isCourse);
 }
 
 function setSettingsCategory(cat) {
@@ -1781,6 +1739,17 @@ function openSettingsModal(defaultCat = "ai") {
     $("course-tone-select").value = state.currentCourse.tone || "balanced";
     const tgt = String(state.currentCourse.target || 80);
     if ($("course-target-select")) $("course-target-select").value = tgt;
+    const minSel = $("course-minutes-select");
+    if (minSel) {
+      const m = String(Number(state.currentCourse.minutes) || 45);
+      if (![...minSel.options].some((o) => o.value === m)) {
+        const opt = document.createElement("option");
+        opt.value = m;
+        opt.textContent = `${m} min`;
+        minSel.appendChild(opt);
+      }
+      minSel.value = m;
+    }
   }
   setSettingsCategory(defaultCat);
   $("modal-settings").classList.remove("hidden");
@@ -1799,6 +1768,7 @@ function renderSettingsParentSelect() {
 function closeModal(id) {
   const el = $(id);
   if (!el || el.dataset.busy === "1") return;
+  if (id === "modal-diagnostic" && !el.classList.contains("hidden")) dgPersistOnClose();
   el.classList.add("hidden");
 }
 
@@ -1957,6 +1927,96 @@ const dg = {
   result: null,
 };
 
+// Draft saving: one PUT at a time, the latest state wins.
+const dgSave = { running: false, pending: null, warned: false };
+
+function dgProgressText(p) {
+  const total = Number(p?.total) || 0;
+  const answered = Math.min(Number(p?.answered) || 0, total);
+  return `${answered} of ${total} answered · ${total - answered} left`;
+}
+
+function dgIsAnswered(a) {
+  return Boolean(a) && !a.skipped && String(a.answer || "").trim() !== "";
+}
+
+function dgAnsweredCount() {
+  let n = 0;
+  dg.questions.forEach((_, i) => {
+    if (dgIsAnswered(dg.answers[i])) n += 1;
+  });
+  return n;
+}
+
+function dgDraftBody() {
+  return JSON.stringify({
+    answers: dg.questions.map((_, i) => {
+      const a = dg.answers[i];
+      return { answer: a ? a.answer || "" : "", skipped: a ? Boolean(a.skipped) : true };
+    }),
+    idx: dg.idx,
+  });
+}
+
+// Mirrors server progress into the studio course and the cached dashboard/sidebar list.
+function dgSetProgress(slug, progress) {
+  let studio = false;
+  if (state.currentCourse?.slug === slug) {
+    state.currentCourse.diag_progress = progress;
+    studio = true;
+  }
+  const row = (state.dashboard?.courses || []).find((c) => c.slug === slug);
+  if (row) row.diag_progress = progress;
+  if (studio) renderCourseStudio();
+  if (studio || row) {
+    renderSidebarCourses();
+    if (row && !$("view-dashboard").classList.contains("hidden")) renderDashboard();
+  }
+}
+
+function dgQueueSave() {
+  if (dg.phase !== "questions" || !dg.questions.length || !dg.slug) return;
+  dgSave.pending = { slug: dg.slug, mode: dg.mode, body: dgDraftBody() };
+  if (!dgSave.running) dgDrainSaves();
+}
+
+async function dgDrainSaves() {
+  dgSave.running = true;
+  while (dgSave.pending) {
+    const job = dgSave.pending;
+    dgSave.pending = null;
+    try {
+      const res = await api(`/api/courses/${encodeURIComponent(job.slug)}/diagnostic/draft`, { method: "PUT", body: job.body });
+      dgSetProgress(job.slug, { answered: res.answered, total: res.total, mode: job.mode });
+    } catch (err) {
+      if (err.status !== 404 && !dgSave.warned) {
+        dgSave.warned = true;
+        showToast("Could not save your progress", true);
+      }
+    }
+  }
+  dgSave.running = false;
+}
+
+function dgPersistOnClose() {
+  if (dg.phase !== "questions") return;
+  dgSaveAnswer();
+  dgQueueSave();
+}
+
+function dgSaveOnHide() {
+  if (dg.phase !== "questions" || !dg.questions.length || $("modal-diagnostic").classList.contains("hidden")) return;
+  dgSaveAnswer();
+  try {
+    fetch(`/api/courses/${encodeURIComponent(dg.slug)}/diagnostic/draft`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: dgDraftBody(),
+      keepalive: true,
+    }).catch(() => {});
+  } catch { /* page is going away */ }
+}
+
 const DG_LEVELS = { beginner: "Beginner", intermediate: "Intermediate", advanced: "Advanced" };
 
 function setDgError(msg) {
@@ -1989,6 +2049,7 @@ function resetDiagnostic(slug, topic) {
   dg.answers = [];
   dg.idx = 0;
   dg.result = null;
+  dgSave.warned = false;
   setDgError("");
 }
 
@@ -2058,6 +2119,21 @@ function renderDgResults() {
     : `<p class="dg-empty">No gaps big enough to need a separate course.</p>`;
 }
 
+// Count + dots; cheap enough to run on every keystroke.
+function renderDgProgress() {
+  const n = dg.questions.length;
+  const answered = dgAnsweredCount();
+  $("dg-count").textContent = `Question ${dg.idx + 1} of ${n}`;
+  $("dg-progress").textContent = `${answered} answered · ${n - answered} left`;
+  $("dg-dots").innerHTML = dg.questions
+    .map((_, i) => {
+      const done = dgIsAnswered(dg.answers[i]);
+      const cls = `ob-dot dg-dot${done ? " done" : ""}${i === dg.idx ? " current" : ""}`;
+      return `<button type="button" class="${cls}" data-dg-goto="${i}" aria-label="Question ${i + 1}, ${done ? "answered" : "not answered"}"${i === dg.idx ? ` aria-current="step"` : ""}></button>`;
+    })
+    .join("");
+}
+
 function renderDiagnostic(focus = true) {
   const phase = dg.phase;
   const topic = dg.mode === "topic";
@@ -2079,6 +2155,8 @@ function renderDiagnostic(focus = true) {
   const skip = $("btn-dg-skip");
   const back = $("btn-dg-back");
   const idk = $("btn-dg-idk");
+  const restart = $("btn-dg-restart");
+  restart.classList.toggle("hidden", phase !== "questions");
   const primary = $("btn-dg-primary");
   const busyPhase = phase === "loading" || phase === "evaluating" || building;
   document.querySelector("#form-diagnostic .modal-footer").classList.toggle("hidden", busyPhase);
@@ -2087,14 +2165,11 @@ function renderDiagnostic(focus = true) {
   if (uiState === "questions") {
     const q = dg.questions[dg.idx];
     const n = dg.questions.length;
-    $("dg-count").textContent = `Question ${dg.idx + 1} of ${n}`;
     $("dg-module").textContent = q.module || `Module ${q.module_no}`;
     $("dg-question").innerHTML = renderMarkdown(q.question);
     $("dg-answer").value = dg.answers[dg.idx]?.answer || "";
-    $("dg-dots").innerHTML = dg.questions
-      .map((_, i) => `<span class="ob-dot ${i === dg.idx ? "current" : i < dg.idx ? "done" : ""}"></span>`)
-      .join("");
     $("dg-dots").setAttribute("aria-label", `Question ${dg.idx + 1} of ${n}`);
+    renderDgProgress();
   }
 
   skip.classList.add("hidden");
@@ -2139,9 +2214,68 @@ function openDiagnostic(slug, topic) {
     return;
   } else if (dg.slug !== slug || dg.phase !== "questions") {
     resetDiagnostic(slug, topic);
+    dg.phase = "loading";
+    setDgBusy(true);
+    dgLoadDraft(dg.slug, dg.token);
   }
   $("modal-diagnostic").classList.remove("hidden");
   renderDiagnostic(!dg.busy);
+}
+
+// Looks for a saved draft; restores it, or falls back to the intro.
+async function dgLoadDraft(slug, token) {
+  let draft = null;
+  try {
+    const res = await api(`/api/courses/${encodeURIComponent(slug)}/diagnostic/draft`);
+    draft = res.draft || null;
+  } catch { /* no draft: show the intro */ }
+  if (token !== dg.token) return;
+  setDgBusy(false);
+  const qs = Array.isArray(draft?.questions) ? draft.questions.filter((q) => q && q.question) : [];
+  if (qs.length && qs.length === draft.questions.length) {
+    const saved = Array.isArray(draft.answers) ? draft.answers : [];
+    dg.mode = draft.mode === "topic" ? "topic" : "modules";
+    dg.questions = qs;
+    dg.answers = qs.map((_, i) => {
+      const a = saved[i];
+      const text = typeof a?.answer === "string" ? a.answer : "";
+      return { answer: text, skipped: a?.skipped === false ? text.trim() === "" : true };
+    });
+    const first = dg.answers.findIndex((a) => !dgIsAnswered(a));
+    const savedIdx = Math.max(0, Math.min(qs.length - 1, Number(draft.idx) || 0));
+    dg.idx = first === -1 ? savedIdx : first;
+    dg.phase = "questions";
+  } else {
+    dg.phase = "intro";
+  }
+  renderDiagnostic(!$("modal-diagnostic").classList.contains("hidden"));
+}
+
+async function dgRestart() {
+  if (dg.busy || dg.phase !== "questions") return;
+  if (!confirm("Start over? Your saved answers for this check will be discarded.")) return;
+  const { slug, token } = dg;
+  dgSave.pending = null;
+  setDgBusy(true);
+  try {
+    await api(`/api/courses/${encodeURIComponent(slug)}/diagnostic/draft`, { method: "DELETE" });
+  } catch (err) {
+    if (token === dg.token) {
+      setDgBusy(false);
+      showToast(err.message || "Could not start over", true);
+    }
+    return;
+  }
+  dgSetProgress(slug, null);
+  if (token !== dg.token) return;
+  setDgBusy(false);
+  dg.token += 1;
+  dg.phase = "intro";
+  dg.questions = [];
+  dg.answers = [];
+  dg.idx = 0;
+  setDgError("");
+  renderDiagnostic();
 }
 
 // The outline already exists (409): drop the modal state quietly and show the course as it is.
@@ -2202,6 +2336,7 @@ async function dgStart() {
   dg.answers = qs.map(() => ({ answer: "", skipped: true }));
   dg.idx = 0;
   dg.phase = "questions";
+  dgSetProgress(slug, { answered: 0, total: qs.length, mode: dg.mode });
   renderDiagnostic();
 }
 
@@ -2210,8 +2345,10 @@ function dgNext() {
   dgSaveAnswer();
   if (dg.idx < dg.questions.length - 1) {
     dg.idx += 1;
+    dgQueueSave();
     renderDiagnostic();
   } else {
+    dgQueueSave();
     dgFinish();
   }
 }
@@ -2228,6 +2365,15 @@ function dgBack() {
   if (dg.phase !== "questions" || dg.idx <= 0) return;
   dgSaveAnswer();
   dg.idx -= 1;
+  dgQueueSave();
+  renderDiagnostic();
+}
+
+function dgGoto(i) {
+  if (dg.busy || dg.phase !== "questions" || i === dg.idx || !dg.questions[i]) return;
+  dgSaveAnswer();
+  dg.idx = i;
+  dgQueueSave();
   renderDiagnostic();
 }
 
@@ -2283,9 +2429,11 @@ async function dgFinish() {
     return;
   }
   state.outlineBusy.delete(slug);
+  dgSave.pending = null;
   // The course changed server-side even if the modal moved on; keep the studio in sync.
   if (state.currentCourse?.slug === slug && res.course) {
     state.currentCourse = res.course;
+    state.currentCourse.diag_progress = null;
     renderCourseStudio();
     renderSidebarCourses();
   }
@@ -2336,8 +2484,10 @@ async function dgBuild() {
     return;
   }
   state.outlineBusy.delete(slug);
+  dgSave.pending = null;
   if (state.currentCourse?.slug === slug && res.course) {
     state.currentCourse = res.course;
+    state.currentCourse.diag_progress = null;
     renderCourseStudio();
     renderSidebarCourses();
   }
@@ -2361,7 +2511,12 @@ async function buildOutlineInline(slug) {
       body: JSON.stringify({ level: "beginner" }),
     });
     state.outlineBusy.delete(slug);
-    if (state.currentCourse?.slug === slug && res.course) state.currentCourse = res.course;
+    if (state.currentCourse?.slug === slug && res.course) {
+      state.currentCourse = res.course;
+      state.currentCourse.diag_progress = null;
+    }
+    const row = (state.dashboard?.courses || []).find((x) => x.slug === slug);
+    if (row) row.diag_progress = null;
     showToast("Course outline ready");
   } catch (err) {
     state.outlineBusy.delete(slug);
@@ -2412,7 +2567,19 @@ function bindDiagnosticEvents() {
   $("btn-dg-skip").addEventListener("click", dgSkip);
   $("btn-dg-back").addEventListener("click", dgBack);
   $("btn-dg-idk").addEventListener("click", dgSkipQuestion);
-  $("dg-answer").addEventListener("input", dgSaveAnswer);
+  $("btn-dg-restart").addEventListener("click", dgRestart);
+  $("dg-dots").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-dg-goto]");
+    if (b) dgGoto(Number(b.dataset.dgGoto));
+  });
+  $("dg-answer").addEventListener("input", () => {
+    dgSaveAnswer();
+    if (dg.phase === "questions") renderDgProgress();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("modal-diagnostic").classList.contains("hidden")) closeModal("modal-diagnostic");
+  });
+  window.addEventListener("pagehide", dgSaveOnHide);
   $("dg-answer").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) {
       e.preventDefault();
@@ -2455,9 +2622,7 @@ function bindEvents() {
   document.querySelectorAll("[data-settings-cat]").forEach((btn) => {
     btn.addEventListener("click", () => setSettingsCategory(btn.dataset.settingsCat));
   });
-  $("btn-new-course").addEventListener("click", () => openCreateModal("course"));
-  $("btn-dash-course").addEventListener("click", () => openCreateModal("course"));
-  $("btn-dash-goal").addEventListener("click", () => openCreateModal("goal"));
+  $("btn-dash-course").addEventListener("click", () => openCreateModal());
   $("btn-dash-onboard").addEventListener("click", openOnboardingModal);
   $("btn-export-anki").addEventListener("click", downloadAnkiCsv);
 
@@ -2478,14 +2643,9 @@ function bindEvents() {
     if (state.obStep < OB_LAST) obNext();
     else submitOnboarding();
   });
-  $("btn-header-new").addEventListener("click", () => openCreateModal("course"));
+  $("btn-header-new").addEventListener("click", () => openCreateModal());
   $("btn-back-dash").addEventListener("click", () => showView("dashboard"));
 
-  // Focus Mode pill in the studio header (theme/bionic/etc. live in the Reading settings panel)
-  $("btn-focus-toggle")?.addEventListener("click", () => {
-    setFocusMode(!state.focusMode);
-    showToast(state.focusMode ? "Focus Mode on (Esc to exit)" : "Focus Mode off");
-  });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && state.focusMode && !readingPanelOpen()) {
       setFocusMode(false);
@@ -2557,7 +2717,6 @@ function bindEvents() {
   $("btn-pomo-reset")?.addEventListener("click", resetPomodoro);
   $("btn-studio-pomo")?.addEventListener("click", togglePomodoro);
   $("btn-studio-pomo-reset")?.addEventListener("click", resetPomodoro);
-  $("btn-pomo-complete")?.addEventListener("click", completePomodoroSession);
 
   // Habit Tracker form
   $("habit-form")?.addEventListener("submit", async (e) => {
@@ -2614,13 +2773,8 @@ function bindEvents() {
   });
   document.querySelectorAll(".modal-overlay").forEach((ov) => {
     ov.addEventListener("click", (e) => {
-      if (e.target === ov && ov.dataset.busy !== "1") ov.classList.add("hidden");
+      if (e.target === ov && ov.dataset.busy !== "1") closeModal(ov.id);
     });
-  });
-
-  // Create Modal Tabs
-  document.querySelectorAll("[data-create-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => setCreateMode(btn.dataset.createMode));
   });
 
   // Delegated course card / sidebar course / habit clicks
@@ -2640,7 +2794,7 @@ function bindEvents() {
     if (addChildBtn) {
       e.stopPropagation();
       closeMobileSidebar();
-      openCreateModal("course", addChildBtn.dataset.addChild);
+      openCreateModal(addChildBtn.dataset.addChild);
       return;
     }
     const checkBtn = e.target.closest("[data-check-level]");
@@ -2823,6 +2977,20 @@ function bindEvents() {
     }
   });
 
+  $("course-minutes-select")?.addEventListener("change", async (e) => {
+    if (!state.currentCourse) return;
+    try {
+      state.currentCourse = await api(`/api/courses/${encodeURIComponent(state.currentCourse.slug)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ minutes: Number(e.target.value) }),
+      });
+      applyCourseDuration(state.currentCourse);
+      showToast(`Session length set to ${e.target.value} min`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
   // Delete Course (inside Settings -> Course)
   $("btn-delete-course")?.addEventListener("click", async () => {
     if (!state.currentCourse) return;
@@ -2876,8 +3044,6 @@ function bindEvents() {
           ...(parentSlug ? { parent: parentSlug } : {}),
           topic: $("nc-topic").value.trim(),
           goal: $("nc-goal").value.trim(),
-          target: Number($("nc-target").value) || 80,
-          minutes: Number($("nc-minutes").value) || 45,
           auto_generate: false,
         }),
       });
@@ -2899,50 +3065,6 @@ function bindEvents() {
     }
   });
 
-  // Dynamic Mastery Goal hint text
-  const targetHints = {
-    "70": "Level 3: understand core concepts and solve with light guidance.",
-    "80": "Level 4: solve real work & interview problems independently.",
-    "90": "Level 4+: handle tricky edge cases, trade-offs, and debugging.",
-    "95": "Level 5: expert mastery — explain every detail from scratch.",
-  };
-  $("nc-target")?.addEventListener("change", (e) => {
-    const hintEl = $("nc-target-hint");
-    if (hintEl) hintEl.textContent = targetHints[e.target.value] || "";
-  });
-
-  // General Goal -> Auto-Generate Courses Form
-  $("form-new-goal").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const btn = $("btn-submit-goal");
-    btn.disabled = true;
-    btn.textContent = "Designing Courses...";
-    try {
-      const res = await api("/api/goals/generate", {
-        method: "POST",
-        body: JSON.stringify({
-          title: $("ng-title").value.trim(),
-          description: $("ng-desc").value.trim(),
-          target: Number($("ng-target").value) || 80,
-          target_date: $("ng-date").value,
-          provider: $("create-provider-select").value,
-          model: $("create-model-select").value,
-        }),
-      });
-      closeModal("modal-create");
-      $("form-new-goal").reset();
-      if (res.parent?.slug) expandCourses([res.parent.slug]);
-      await loadDashboard();
-      showToast(`Generated ${res.courses.length} courses for "${res.goal.title}"`);
-      showView("dashboard");
-    } catch (err) {
-      showToast(err.message, true);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "Auto-Generate Courses";
-    }
-  });
-
   // Provider -> Model dropdown sync
   $("set-provider").addEventListener("change", (e) => {
     populateModelSelect($("set-model-select"), e.target.value);
@@ -2954,10 +3076,6 @@ function bindEvents() {
       populateModelSelect($(`set-${sel.dataset.roleProvider}-model`), e.target.value);
     });
   });
-  $("create-provider-select").addEventListener("change", (e) => {
-    populateModelSelect($("create-model-select"), e.target.value);
-  });
-
   // Settings Form
   $("form-settings").addEventListener("submit", async (e) => {
     e.preventDefault();

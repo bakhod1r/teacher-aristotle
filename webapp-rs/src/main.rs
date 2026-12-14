@@ -7,7 +7,7 @@ use crate::ai::{
     generate_course_outline, generate_goal_roadmap,
     get_providers_status, is_valid_provider, parse_aristotle_update, refresh_gemini_models,
 };
-use crate::db::{AristotleDB, ModuleSeed, OutlineError, today_iso};
+use crate::db::{AristotleDB, DraftError, ModuleSeed, OutlineError, today_iso};
 use axum::{
     Json, Router,
     extract::{Path as AxumPath, Query, Request, State},
@@ -260,7 +260,6 @@ async fn api_create_course(State(st): State<SharedState>, Json(body): Json<Value
     if topic.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "Topic is required");
     }
-    let language = body.get("language").and_then(|v| v.as_str()).unwrap_or("Auto");
     let goal = body.get("goal").and_then(|v| v.as_str()).unwrap_or("");
     let mut parent_id = None;
     if let Some(pslug) = body.get("parent").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
@@ -292,7 +291,7 @@ async fn api_create_course(State(st): State<SharedState>, Json(body): Json<Value
 
     match st
         .db
-        .create_course_in(topic, language, goal, target, tone, minutes, None, parent_id, &modules)
+        .create_course_in(topic, goal, target, tone, minutes, None, parent_id, &modules)
     {
         Ok(course) => (
             StatusCode::CREATED,
@@ -318,11 +317,10 @@ async fn api_patch_course(
     let tone = body.get("tone").and_then(|v| v.as_str());
     let target = body.get("target").and_then(|v| v.as_i64());
     let minutes = body.get("minutes").and_then(|v| v.as_i64());
-    let language = body.get("language").and_then(|v| v.as_str());
     let parent = body.get("parent").and_then(|v| v.as_str());
     match st
         .db
-        .update_course_settings(&slug, tone, target, minutes, language, parent)
+        .update_course_settings(&slug, tone, target, minutes, parent)
     {
         Ok(c) => Json(c).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
@@ -538,63 +536,10 @@ async fn api_clear_chat(State(st): State<SharedState>, AxumPath(slug): AxumPath<
 fn make_container(
     db: &AristotleDB,
     title: &str,
-    language: &str,
     target: i64,
     goal_id: Option<i64>,
 ) -> Option<Value> {
-    db.create_course(title, language, "", target, "balanced", 45, goal_id, &[]).ok()
-}
-
-async fn api_generate_goal(State(st): State<SharedState>, Json(body): Json<Value>) -> Response {
-    let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
-    if title.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "Goal title is required");
-    }
-    let desc = body.get("description").and_then(|v| v.as_str()).unwrap_or("");
-    let target_date = body.get("target_date").and_then(|v| v.as_str()).unwrap_or("");
-    let language = body.get("language").and_then(|v| v.as_str()).unwrap_or("Auto");
-    let target = body.get("target").and_then(|v| v.as_i64()).unwrap_or(80);
-    let provider = body.get("provider").and_then(|v| v.as_str());
-    let model = body.get("model").and_then(|v| v.as_str());
-
-    let goal_rec = match st.db.create_goal(title, desc, target_date) {
-        Ok(g) => g,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    let gid = goal_rec["id"].as_i64();
-
-    let (specs, gen_source) =
-        generate_goal_roadmap(&st.http, &st.db, title, desc, provider, model).await;
-
-    let parent = make_container(&st.db, title, language, target, gid);
-    let parent_id = parent.as_ref().and_then(|p| p["id"].as_i64());
-    let mut created_courses = Vec::new();
-    for spec in specs {
-        if let Ok(c) = st.db.create_course_in(
-            &spec.topic,
-            language,
-            &spec.goal,
-            target,
-            "balanced",
-            45,
-            gid,
-            parent_id,
-            &spec.modules,
-        ) {
-            created_courses.push(c);
-        }
-    }
-
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "goal": goal_rec,
-            "parent": parent,
-            "courses": created_courses,
-            "generated_by": gen_source,
-        })),
-    )
-        .into_response()
+    db.create_course(title, "", target, "balanced", 45, goal_id, &[]).ok()
 }
 
 // ---------- Placement diagnostic ----------
@@ -619,10 +564,53 @@ async fn api_diag_start(State(st): State<SharedState>, AxumPath(slug): AxumPath<
     if modules.is_empty() {
         let (questions, gen_by) =
             generate_topic_questions(&st.http, &st.db, topic, course["goal"].as_str().unwrap_or(""), &course_path(&course)).await;
-        return Json(json!({ "mode": "topic", "questions": questions, "generated_by": gen_by })).into_response();
+        let saved = save_draft(&st, &slug, "topic", &questions);
+        return Json(json!({ "mode": "topic", "questions": questions, "generated_by": gen_by, "draft_saved": saved })).into_response();
     }
     let (questions, gen_by) = generate_diagnostic_questions(&st.http, &st.db, topic, &modules).await;
-    Json(json!({ "mode": "modules", "questions": questions, "generated_by": gen_by })).into_response()
+    let saved = save_draft(&st, &slug, "modules", &questions);
+    Json(json!({ "mode": "modules", "questions": questions, "generated_by": gen_by, "draft_saved": saved })).into_response()
+}
+
+/// Best-effort draft upsert; never fails the request.
+fn save_draft(st: &SharedState, slug: &str, mode: &str, questions: &impl serde::Serialize) -> bool {
+    let Ok(q) = serde_json::to_value(questions) else { return false };
+    st.db.save_diag_draft(slug, mode, &q).is_ok()
+}
+
+fn draft_err(e: DraftError) -> Response {
+    match e {
+        DraftError::NotFound(m) => err_resp(StatusCode::NOT_FOUND, m),
+        DraftError::Invalid(m) => err_resp(StatusCode::BAD_REQUEST, m),
+        DraftError::Db(m) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, m),
+    }
+}
+
+async fn api_diag_draft_get(State(st): State<SharedState>, AxumPath(slug): AxumPath<String>) -> Response {
+    match st.db.get_diag_draft(&slug) {
+        Ok(d) => Json(json!({ "draft": d })).into_response(),
+        Err(e) => draft_err(e),
+    }
+}
+
+async fn api_diag_draft_put(
+    State(st): State<SharedState>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let idx = body["idx"].as_i64().unwrap_or(0);
+    match st.db.update_diag_draft(&slug, &body["answers"], idx) {
+        Ok((answered, total)) => Json(json!({ "ok": true, "answered": answered, "total": total })).into_response(),
+        Err(e) => draft_err(e),
+    }
+}
+
+async fn api_diag_draft_delete(State(st): State<SharedState>, AxumPath(slug): AxumPath<String>) -> Response {
+    match st.db.delete_diag_draft(&slug) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Course not found"),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 /// Ancestor topics joined as "A > B" (empty for a top-level course).
@@ -768,12 +756,13 @@ async fn api_diag_finish(
     if let Err(e) = st.db.apply_placement(&slug, &scores) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
+    let _ = st.db.delete_diag_draft(&slug);
 
     let mut created = Vec::new();
     if let Some(pid) = st.db.course_id_by_slug(&slug) {
         let mut existing = st.db.child_topics(pid);
         let s = |k: &str, d: &str| course[k].as_str().unwrap_or(d).to_string();
-        let (language, tone) = (s("language", "English"), s("tone", "balanced"));
+        let tone = s("tone", "balanced");
         let minutes = course["minutes"].as_i64().unwrap_or(45);
         let target = course["target"].as_i64().unwrap_or(80);
         for g in select_weak(&grades) {
@@ -782,7 +771,7 @@ async fn api_diag_finish(
                 continue;
             }
             let goal = format!("Close the gap: {}", g.verdict);
-            if let Ok(c) = st.db.create_course_in(&t, &language, &goal, target, &tone, minutes, None, Some(pid), &g.outline) {
+            if let Ok(c) = st.db.create_course_in(&t, &goal, target, &tone, minutes, None, Some(pid), &g.outline) {
                 existing.push(t);
                 created.push(c);
             }
@@ -917,12 +906,6 @@ async fn api_onboarding(State(st): State<SharedState>, Json(body): Json<Value>) 
     let style = pick("style", &["strict", "balanced", "gentle"], "balanced");
     let minutes_per_day = body.get("minutes_per_day").and_then(|v| v.as_i64()).unwrap_or(45);
     let minutes = minutes_per_day.clamp(5, 240);
-    let language = body
-        .get("language")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Auto");
 
     // Shown to the user on the goal card.
     let summary = format!("{} level · {minutes} min/day · {style} style", capitalize(level));
@@ -938,13 +921,12 @@ async fn api_onboarding(State(st): State<SharedState>, Json(body): Json<Value>) 
     let gid = goal_rec["id"].as_i64();
     let (specs, gen_source) = generate_goal_roadmap(&st.http, &st.db, goal, &desc, None, None).await;
 
-    let parent = make_container(&st.db, goal, language, level_target(level), gid);
+    let parent = make_container(&st.db, goal, level_target(level), gid);
     let parent_id = parent.as_ref().and_then(|p| p["id"].as_i64());
     let mut courses = Vec::new();
     for spec in specs {
         if let Ok(c) = st.db.create_course_in(
             &spec.topic,
-            language,
             &spec.goal,
             level_target(level),
             style,
@@ -1114,11 +1096,14 @@ async fn main() {
         .route("/api/courses/{slug}/chat", post(api_chat).delete(api_clear_chat))
         .route("/api/courses/{slug}/diagnostic/start", post(api_diag_start))
         .route("/api/courses/{slug}/diagnostic/finish", post(api_diag_finish))
+        .route(
+            "/api/courses/{slug}/diagnostic/draft",
+            get(api_diag_draft_get).put(api_diag_draft_put).delete(api_diag_draft_delete),
+        )
         .route("/api/courses/{slug}/outline", post(api_course_outline))
         .route("/api/courses/{slug}/export.csv", get(api_export_csv))
         .route("/api/activity", get(api_activity))
         .route("/api/onboarding", post(api_onboarding))
-        .route("/api/goals/generate", post(api_generate_goal))
         .route("/api/habits", get(api_list_habits).post(api_create_habit))
         .route("/api/habits/{id}/toggle", post(api_toggle_habit))
         .route("/api/habits/{id}", delete(api_delete_habit))

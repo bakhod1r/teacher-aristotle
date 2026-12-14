@@ -22,8 +22,7 @@ A native **Rust + SQLite** personal learning studio built around the **Teacher A
   - Open Knowledge Gaps count
 - **Course Progress Cards:** Visual progress bar with target marker, mastery level (`Level 0–5`), per-module mini bars, due review & gap badges, and one-click continuation.
 - **Learning Plan Creation:**
-  - **Single Course:** Create a course with AI-generated modules & starter units, preset Mastery Goal choices (`70%`, `80%`, `90%`, `95%`), preset Session Length (`15–90 min`), and inline `?` tooltips + helper hints.
-  - **General Goal → Auto-Generate Courses:** Describe a broad goal (e.g., *"Become a Senior Backend Engineer"*) and AI automatically generates 3–5 structured courses linked to that goal.
+  - **Single Course:** Create a course from a topic, an optional parent course and an optional specific goal. Session length is set per course in Settings → Course.
 
 ### 3. Multi-Provider AI Tutor Chat & Live Model Selection
 - **Supported Providers:**
@@ -43,7 +42,7 @@ A native **Rust + SQLite** personal learning studio built around the **Teacher A
 - **Draggable Min/Max Resizer:** Drag the vertical divider between Chat and the Inspector panel (`260px`–`620px`), or click the pill handle / double-click to minimize/maximize the side panel (persisted in `localStorage`).
 
 ### 5. Productivity & Consistency Tools
-- **Pomodoro Focus Timer:** `15m` Quick Sprint, `25m` Pomodoro, and `90m` Deep Work presets with circular SVG countdown ring, Start/Pause/Reset, manual `+1 Log`, and automatic SQLite logging of daily focus sessions.
+- **Pomodoro Focus Timer:** `15m` Quick Sprint, `25m` Pomodoro, and `90m` Deep Work presets with circular SVG countdown ring, Start/Pause/Reset, and automatic SQLite logging of daily focus sessions.
 - **Daily Habit Tracker:** Starter study habits + add/delete custom habits, one-click daily check-in with `checkPop` animation, live streak counter (`Xd`), and 7-day completion dot strip saved in SQLite.
 
 ### 6. UI/UX Pro Max Polish, Themes & Reading Modes
@@ -61,6 +60,7 @@ A native **Rust + SQLite** personal learning studio built around the **Teacher A
 ### 7. Course Hierarchy, Adaptive Setup, Export & Activity
 - **Hierarchical Courses:** Any course can hold sub-courses to any depth. Sidebar shows a collapsible tree with a `+` on each row; dashboard cards list their sub-courses; the studio has a breadcrumb and a Sub-courses block. A parent's percentage is the average of everything inside it; empty "folder" courses do not drag down overall stats. Move a course from Settings → Course → Parent course. Deleting a parent keeps its sub-courses.
 - **Level First:** Creating a single course generates nothing; the course is created empty at once. A five-question level check about the topic follows, and the outline (modules and units) is then built for that level, compressing what you already know. "Skip" builds a beginner outline instead.
+- **Resumable Level Check:** Questions and answers of an unfinished level or placement check are stored in SQLite per course. Closing the dialog or reloading keeps them; the studio and sidebar show how many are answered and how many are left, and "Start over" discards the draft.
 - **Placement Check:** After a course is created (or from the studio's `Placement check` button) the app asks one open question per module, grades the answers, sets starting scores, and generates sub-courses for every module scored below 50 (up to four, weakest first). Re-running it never duplicates sub-courses.
 - **Reading Settings Panel:** Floating button (bottom-right) opens one panel for 12 themes, reading font, size, margin, bold, bionic, focus, and full screen, with reset. All UI preferences are stored in SQLite (`/api/prefs`).
 - **One Timer:** The course session timer is merged into the Pomodoro; the studio header shows the same timer, sized by the course's session length, and logs focus time to the course it was started in.
