@@ -445,6 +445,12 @@ async fn call_claude_cli(
     // CLAUDE.md, hooks, skills and MCP servers; --tools "" disables all tools. All are documented
     // in `claude --help`. The prompt itself goes through stdin, not argv.
     let mut cmd = Command::new(claude_bin);
+    // Run the CLI in an empty private directory so it has no project files to discover or read:
+    // the tutor needs nothing from the file system.
+    let workdir = default_home().join("cli-workdir");
+    if fs::create_dir_all(&workdir).is_ok() {
+        cmd.current_dir(&workdir);
+    }
     cmd.arg("-p")
         .arg("--output-format")
         .arg("text")
@@ -751,7 +757,7 @@ TEACHING RULES:
    Valid kinds: "check", "apply", "lab", "surprise", "review", "edge", "teachback".
    Include "result" ONLY when the student's last message was an answer to a question you asked. If the student asked a question, requested an explanation, or just said "continue", do NOT include "result" (terms alone are fine); omit the tag entirely when nothing was graded and no new term was introduced.
    Optional "gap_id": an integer. When the student's answer addresses one of the open gaps listed above (Gap #<id>), set "gap_id" to that id: a correct answer counts toward closing it (2 in a row), a wrong or partial answer resets it. For a wrong/partial answer that reveals a NEW misunderstanding, put a short description in "gap" instead (and leave "gap_id" null).
-4. FOCUS MOVES AUTOMATICALLY: the app moves the Current Focus Unit to the next unit once a unit is mastered. When the Current Focus Unit differs from the unit discussed in the previous turns, open the new unit with a two-to-three sentence concept and one question, and never announce scores yourself.{}
+4. FOCUS MOVES AUTOMATICALLY: the app moves the Current Focus Unit to the next unit once a unit is mastered. When the Current Focus Unit differs from the unit discussed in the previous turns, open the new unit with a two-to-three sentence concept and one question, and never announce scores yourself. Until the app moves it, STAY on the Current Focus Unit: every concept, question and aristotle_update is about that unit only; never start the next unit yourself, even after a correct answer - ask a harder or more applied question on the same unit instead.{}
 "#,
         course["topic"].as_str().unwrap_or(""),
         course["goal"].as_str().filter(|s| !s.is_empty()).unwrap_or("Mastery"),

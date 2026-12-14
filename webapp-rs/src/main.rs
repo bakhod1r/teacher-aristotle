@@ -522,10 +522,11 @@ async fn api_chat(
     let mut event_id: Option<i64> = None;
 
     if let Some(upd) = update_opt {
-        let unit_code = upd
-            .get("unit")
-            .and_then(|v| v.as_str())
-            .or_else(|| course["focus_unit"].as_str());
+        // The grade always belongs to the unit in focus when the question was asked; the unit named
+        // by the model is used only when the course has no focus unit.
+        let unit_code = course["focus_unit"]
+            .as_str()
+            .or_else(|| upd.get("unit").and_then(|v| v.as_str()));
         if let (Some(uc), Some(res_str)) = (unit_code, upd.get("result").and_then(|v| v.as_str())) {
             let kind = upd.get("kind").and_then(|v| v.as_str()).unwrap_or("check");
             let note = upd.get("note").and_then(|v| v.as_str()).unwrap_or("AI-graded answer");

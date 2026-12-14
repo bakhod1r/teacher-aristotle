@@ -191,9 +191,12 @@ Update routine:
 ```bash
 cd webapp-rs
 cargo build --release
-cp target/release/teacher-aristotle-web "$HOME/.teacher-aristotle/bin/"
+cp target/release/teacher-aristotle-web "$HOME/.teacher-aristotle/bin/teacher-aristotle-web.new"
+mv -f "$HOME/.teacher-aristotle/bin/teacher-aristotle-web.new" "$HOME/.teacher-aristotle/bin/teacher-aristotle-web"
 launchctl kickstart -k gui/$(id -u)/com.teacher-aristotle.web
 ```
+
+Replace the binary with a rename, not by copying over it: on Apple silicon macOS can kill (signal 9) a binary whose file was overwritten in place.
 
 The PATH entry matters because launchd gives agents a minimal PATH, and the app finds the Claude CLI through it (it also tries `/opt/homebrew/bin/claude`). If `claude` lives elsewhere, add its directory.
 
