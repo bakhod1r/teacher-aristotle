@@ -214,9 +214,11 @@ The PATH entry matters because launchd gives agents a minimal PATH, and the app 
 
 ## Development
 
+Contribution rules and the pull request checklist are in [../CONTRIBUTING.md](../CONTRIBUTING.md).
+
 ```bash
 cargo test
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 node --check static/app.js
 cargo build --release && scripts/smoke.sh
 ```

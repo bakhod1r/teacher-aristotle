@@ -1,8 +1,21 @@
 # Teacher Aristotle
 
+[![webapp-rs](https://github.com/bakhod1r/teacher-aristotle/actions/workflows/webapp-rs.yml/badge.svg)](https://github.com/bakhod1r/teacher-aristotle/actions/workflows/webapp-rs.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE.md)
+
 Project page: https://bakhod1r.github.io/teacher-aristotle/
 
-An agent skill that turns an LLM into a personal tutor. It teaches a topic of
+A personal tutor that keeps score. It comes in two forms that share the same
+teaching method:
+
+- **Agent skill** ([teacher-aristotle/](teacher-aristotle/)): a `SKILL.md` and a
+  small state script. The tutor runs inside Claude Code or another agent, in
+  your terminal.
+- **Web studio** ([webapp-rs/](webapp-rs/)): a local Rust app with a browser
+  UI, a skill map, one chat thread per unit, backups and Git sync. See
+  [Web studio](#web-studio).
+
+Either one teaches a topic of
 your choice by divide and conquer: the topic is split into modules and small
 units, and each unit gets a short concept followed by questions. Every answer is
 scored, wrong answers open gaps that are worked on before moving ahead, and
@@ -47,7 +60,7 @@ units come back for review on set dates.
 - **Teaches in your language.** It follows the language you write in. Trigger
   phrases are included for English, Uzbek, and Russian.
 
-## Install
+## Install the agent skill
 
 Claude Code:
 
@@ -87,19 +100,45 @@ each session; paste it back with "resume from:" to continue.
 | `save state` | Write the state file, or print it |
 | `resume from:` + block | Continue from a saved block |
 
-## Testing a change
+## Web studio
 
-`python3 tests/test_state.py` checks the scoring script.
-`python3 tests/run_scenarios.py` installs nothing: it drives the installed skill
-through real `claude -p` sessions in a temporary state directory and checks the
-results (it uses your Claude account and takes a few minutes).
-[tests/scenarios.md](tests/scenarios.md) lists the tutor behaviours to check by
-hand after editing the skill.
+![The web studio: skill map on the left, tutor chat on the right](site/assets/studio.png)
+
+The same method as a local web app: one Rust binary that serves a browser UI on
+`127.0.0.1` and keeps everything in one SQLite file on your machine. The tutor
+is an AI provider you choose (Gemini API, the Claude CLI, or the Claude API).
+
+```bash
+git clone https://github.com/bakhod1r/teacher-aristotle
+cd teacher-aristotle/webapp-rs
+cargo build --release
+./target/release/teacher-aristotle-web
+```
+
+Then open http://127.0.0.1:3847. It needs Rust 1.88 or newer on macOS or Linux.
+Providers, backups, Git sync, running at login and the security model are in
+[webapp-rs/README.md](webapp-rs/README.md); the full feature list is in
+[FEATURES.md](FEATURES.md).
+
+The skill and the web studio keep separate state. The web studio imports
+existing `~/.teacher-aristotle/<topic>.json` courses once, on first start.
+
+## Repository layout
+
+| Path | What it is |
+|------|------------|
+| `teacher-aristotle/` | The agent skill: `SKILL.md` and `scripts/state.py` |
+| `tests/` | Tests for the skill's scoring script and tutor scenarios |
+| `webapp-rs/` | The web studio (Rust backend, embedded HTML/CSS/JS) |
+| `design-system/` | Design tokens and rules the web studio UI follows |
+| `site/` | The project page, published with GitHub Pages |
+| `.github/workflows/` | CI for the web studio and the Pages deploy |
 
 ## Contributing
 
-Issues and pull requests are welcome. Please run the scenarios before opening a
-pull request and say which ones you ran.
+Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says
+how to set up, which checks to run for each part of the repository, and what a
+pull request should contain.
 
 ## Origin and license
 
