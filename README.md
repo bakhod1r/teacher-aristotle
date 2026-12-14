@@ -71,9 +71,13 @@ Homebrew, on macOS or Linux:
 
 ```bash
 brew tap bakhod1r/teacher-aristotle https://github.com/bakhod1r/teacher-aristotle
+brew trust bakhod1r/teacher-aristotle
 brew install teacher-aristotle
 brew services start teacher-aristotle
 ```
+
+`brew trust` is needed on Homebrew 7 and newer, which does not load a third-party
+tap until you approve it; on an older Homebrew, leave that line out.
 
 Open **http://teacher-aristotle.localhost**. After the first visit, typing
 `teacher-aristotle` in the address bar is enough.

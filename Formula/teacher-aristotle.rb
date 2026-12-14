@@ -1,3 +1,7 @@
+# Install:
+#   brew tap bakhod1r/teacher-aristotle https://github.com/bakhod1r/teacher-aristotle
+#   brew trust bakhod1r/teacher-aristotle   (Homebrew 7 and newer)
+#   brew install teacher-aristotle
 class TeacherAristotle < Formula
   desc "Local mastery-learning studio with an AI tutor that keeps score"
   homepage "https://bakhod1r.github.io/teacher-aristotle/"
