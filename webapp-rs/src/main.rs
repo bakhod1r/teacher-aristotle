@@ -9,7 +9,7 @@ use crate::ai::{
     generate_course_outline, generate_goal_roadmap, generate_unit_names,
     get_providers_status, is_valid_provider, parse_aristotle_update, refresh_gemini_models,
 };
-use crate::db::{AristotleDB, ClearScope, DraftError, EditError, MODULE_HAS_UNITS, ModuleSeed, OutlineError, UndoError, today_iso};
+use crate::db::{AristotleDB, ClearScope, DraftError, EditError, MODULE_HAS_UNITS, MessageError, ModuleSeed, OutlineError, UndoError, today_iso};
 use axum::{
     Json, Router, body::Bytes,
     extract::{ConnectInfo, Path as AxumPath, Query, Request, State},
@@ -508,6 +508,48 @@ async fn api_undo_grade(
     }
 }
 
+fn message_err(e: MessageError) -> Response {
+    match e {
+        MessageError::CourseNotFound => err_resp(StatusCode::NOT_FOUND, "Course not found"),
+        MessageError::MessageNotFound => err_resp(StatusCode::NOT_FOUND, "Message not found"),
+        MessageError::NotUser => err_resp(StatusCode::BAD_REQUEST, "Only your own messages can be edited"),
+        MessageError::BadText(m) => err_resp(StatusCode::BAD_REQUEST, m),
+        MessageError::NotLatest => err_resp(StatusCode::CONFLICT, "Only the last message you sent in a thread can be sent again"),
+        MessageError::GradeLocked => {
+            err_resp(StatusCode::CONFLICT, "The tutor's answer was graded and later grades depend on it, so it cannot be replaced")
+        }
+        MessageError::Db(m) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, m),
+    }
+}
+
+/// Edits the text of one of the learner's messages in place; replies and grades stay as they are.
+async fn api_edit_message(
+    State(st): State<SharedState>,
+    AxumPath((slug, id)): AxumPath<(String, i64)>,
+    Json(body): Json<Value>,
+) -> Response {
+    let text = body.get("content").and_then(Value::as_str).unwrap_or("");
+    match st.db.edit_message_text(&slug, id, text) {
+        Ok(msg) => match st.db.get_course_detail(&slug) {
+            Some(course) => Json(json!({ "message": msg, "course": course })).into_response(),
+            None => err_resp(StatusCode::NOT_FOUND, "Course not found"),
+        },
+        Err(e) => message_err(e),
+    }
+}
+
+/// Withdraws the last exchange of a thread (the learner's message, the tutor's reply and its grade)
+/// so that the message can be written again and sent through `chat`.
+async fn api_rewind_message(State(st): State<SharedState>, AxumPath((slug, id)): AxumPath<(String, i64)>) -> Response {
+    match st.db.rewind_exchange(&slug, id) {
+        Ok(r) => match st.db.get_course_detail(&slug) {
+            Some(course) => Json(json!({ "rewound": r, "course": course })).into_response(),
+            None => err_resp(StatusCode::NOT_FOUND, "Course not found"),
+        },
+        Err(e) => message_err(e),
+    }
+}
+
 async fn api_add_term(
     State(st): State<SharedState>,
     AxumPath(slug): AxumPath<String>,
@@ -542,6 +584,9 @@ async fn api_chat(
     let user_text = body.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
     if user_text.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "Message cannot be empty");
+    }
+    if user_text.chars().count() > crate::db::MAX_MESSAGE_CHARS {
+        return err_resp(StatusCode::BAD_REQUEST, "Message is too long");
     }
     let provider = body.get("provider").and_then(|v| v.as_str());
     let model = body.get("model").and_then(|v| v.as_str());
@@ -1341,6 +1386,8 @@ async fn main() {
         .route("/api/courses/{slug}/terms", post(api_add_term))
         .route("/api/courses/{slug}/chat", post(api_chat).delete(api_clear_chat))
         .route("/api/courses/{slug}/chat/clear", post(api_clear_chat))
+        .route("/api/courses/{slug}/messages/{id}", axum::routing::patch(api_edit_message))
+        .route("/api/courses/{slug}/messages/{id}/rewind", post(api_rewind_message))
         .route("/api/courses/{slug}/diagnostic/start", post(api_diag_start))
         .route("/api/courses/{slug}/diagnostic/finish", post(api_diag_finish))
         .route(

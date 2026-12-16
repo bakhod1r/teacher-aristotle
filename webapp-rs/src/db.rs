@@ -20,6 +20,25 @@ pub enum UndoError {
     Db(String),
 }
 
+/// Why `rewind_exchange` / `edit_message_text` refused.
+#[derive(Debug)]
+pub enum MessageError {
+    CourseNotFound,
+    MessageNotFound,
+    /// Only the learner's own messages can be edited.
+    NotUser,
+    /// The text is empty or too long.
+    BadText(&'static str),
+    /// The message is not the last one the learner sent in its thread.
+    NotLatest,
+    /// The reply was graded and a later grade depends on it, so the grade cannot be taken back.
+    GradeLocked,
+    Db(String),
+}
+
+/// Longest message the learner can send or edit, in characters.
+pub const MAX_MESSAGE_CHARS: usize = 20_000;
+
 pub const LADDER: [i64; 5] = [1, 3, 7, 14, 30];
 
 pub fn default_home() -> PathBuf {
@@ -2438,6 +2457,117 @@ impl AristotleDB {
         }))
     }
 
+    /// Changes the text of one of the learner's messages in place. Replies and grades are untouched.
+    pub fn edit_message_text(&self, slug: &str, message_id: i64, text: &str) -> Result<Value, MessageError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(MessageError::BadText("Message cannot be empty"));
+        }
+        if text.chars().count() > MAX_MESSAGE_CHARS {
+            return Err(MessageError::BadText("Message is too long"));
+        }
+        let db_err = |e: rusqlite::Error| MessageError::Db(e.to_string());
+        let conn = self.conn.lock().map_err(|_| MessageError::Db("DB lock poisoned".into()))?;
+        let cid: i64 = conn
+            .query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+            .optional()
+            .map_err(db_err)?
+            .ok_or(MessageError::CourseNotFound)?;
+        let (role, old, meta_txt): (String, String, String) = conn
+            .query_row(
+                "SELECT role, content, meta_json FROM messages WHERE id = ?1 AND course_id = ?2",
+                params![message_id, cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or(MessageError::MessageNotFound)?;
+        if role != "user" {
+            return Err(MessageError::NotUser);
+        }
+        let ts = now_iso();
+        if old != text {
+            let mut meta: Value = serde_json::from_str(&meta_txt).unwrap_or_else(|_| json!({}));
+            if !meta.is_object() {
+                meta = json!({});
+            }
+            meta["edited_at"] = json!(ts);
+            conn.execute(
+                "UPDATE messages SET content = ?1, meta_json = ?2 WHERE id = ?3",
+                params![text, meta.to_string(), message_id],
+            )
+            .map_err(db_err)?;
+            let _ = conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![ts, cid]);
+        }
+        Ok(json!({ "id": message_id, "content": text, "changed": old != text }))
+    }
+
+    /// Withdraws the last exchange of a thread so the learner can answer again: removes this
+    /// message (it must be the last one the learner sent in its thread) and the tutor's reply to
+    /// it, and takes the reply's grade back when it had one. Terms the reply saved stay.
+    /// Returns the removed ids, the unit of the thread and the original text.
+    pub fn rewind_exchange(&self, slug: &str, message_id: i64) -> Result<Value, MessageError> {
+        let db_err = |e: rusqlite::Error| MessageError::Db(e.to_string());
+        let (cid, text, unit_id, reply) = {
+            let conn = self.conn.lock().map_err(|_| MessageError::Db("DB lock poisoned".into()))?;
+            let cid: i64 = conn
+                .query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get(0))
+                .optional()
+                .map_err(db_err)?
+                .ok_or(MessageError::CourseNotFound)?;
+            let (role, text, unit_id): (String, String, Option<i64>) = conn
+                .query_row(
+                    "SELECT role, content, unit_id FROM messages WHERE id = ?1 AND course_id = ?2",
+                    params![message_id, cid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(db_err)?
+                .ok_or(MessageError::MessageNotFound)?;
+            if role != "user" {
+                return Err(MessageError::NotUser);
+            }
+            let mut stmt = conn
+                .prepare("SELECT id, role, meta_json FROM messages WHERE course_id = ?1 AND id > ?2 AND unit_id IS ?3 ORDER BY id")
+                .map_err(db_err)?;
+            let later: Vec<(i64, String, String)> = stmt
+                .query_map(params![cid, message_id, unit_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(db_err)?
+                .flatten()
+                .collect();
+            if later.len() > 1 || later.first().is_some_and(|(_, r, _)| r != "assistant") {
+                return Err(MessageError::NotLatest);
+            }
+            (cid, text, unit_id, later.into_iter().next())
+        };
+
+        let mut removed = vec![message_id];
+        let mut undone = false;
+        if let Some((reply_id, _, meta_txt)) = &reply {
+            removed.push(*reply_id);
+            let meta: Value = serde_json::from_str(meta_txt).unwrap_or(Value::Null);
+            let graded = meta["score"].is_object() && meta["score"]["undone"].as_bool() != Some(true);
+            if graded {
+                match self.undo_last_grade(slug, Some(*reply_id)) {
+                    Ok(_) => undone = true,
+                    Err(UndoError::Mismatch) => return Err(MessageError::GradeLocked),
+                    // The grade's unit or event is already gone: nothing left to take back.
+                    Err(UndoError::Stale | UndoError::NothingToUndo) => {}
+                    Err(UndoError::CourseNotFound) => return Err(MessageError::CourseNotFound),
+                    Err(UndoError::Db(e)) => return Err(MessageError::Db(e)),
+                }
+            }
+        }
+        {
+            let conn = self.conn.lock().map_err(|_| MessageError::Db("DB lock poisoned".into()))?;
+            for id in &removed {
+                conn.execute("DELETE FROM messages WHERE id = ?1 AND course_id = ?2", params![id, cid]).map_err(db_err)?;
+            }
+            let _ = conn.execute("UPDATE courses SET updated_at = ?1 WHERE id = ?2", params![now_iso(), cid]);
+        }
+        Ok(json!({ "removed": removed, "undone": undone, "unit_id": unit_id, "text": text }))
+    }
+
     pub fn clear_messages(&self, slug: &str, scope: ClearScope) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         if let Ok(cid) = conn.query_row("SELECT id FROM courses WHERE slug = ?1", params![slug], |r| r.get::<_, i64>(0)) {
@@ -3819,6 +3949,135 @@ mod tests {
         let db = temp_db();
         let mode = fs::metadata(&db.db_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    // ---------- editing sent messages ----------
+
+    /// One question-and-reply exchange in a thread; a graded reply is linked to its score event.
+    fn exchange(db: &AristotleDB, slug: &str, unit_id: Option<i64>, code: Option<&str>, result: &str) -> (i64, i64) {
+        let u = db.add_message(slug, "user", "my answer", "", "", &json!({}), unit_id).unwrap();
+        let mut meta = json!({});
+        let mut event = None;
+        if let Some(code) = code {
+            let r = db.record_answer(slug, code, result, "check", "", None, None).unwrap();
+            meta = json!({ "score": { "unit": code, "before": r["before"], "after": r["after"], "delta": r["delta"] } });
+            event = r["event_id"].as_i64();
+        }
+        let a = db.add_message(slug, "assistant", "reply", "p", "m", &meta, unit_id).unwrap();
+        if let Some(e) = event {
+            db.set_event_message(e, a["id"].as_i64().unwrap()).unwrap();
+        }
+        (u["id"].as_i64().unwrap(), a["id"].as_i64().unwrap())
+    }
+
+    fn message_ids(db: &AristotleDB, slug: &str) -> Vec<i64> {
+        db.get_course_detail(slug).unwrap()["messages"].as_array().unwrap().iter().filter_map(|m| m["id"].as_i64()).collect()
+    }
+
+    #[test]
+    fn rewind_removes_exchange_and_takes_the_grade_back() {
+        let db = temp_db();
+        let slug = one_unit_course(&db, 50);
+        let before = unit_row(&db, &slug, "1.1");
+        let uid = db.get_course_detail(&slug).unwrap()["focus_unit_id"].as_i64();
+        let (u, a) = exchange(&db, &slug, uid, Some("1.1"), "correct");
+        assert_ne!(unit_row(&db, &slug, "1.1"), before);
+        let r = db.rewind_exchange(&slug, u).unwrap();
+        assert_eq!(r["removed"], json!([u, a]));
+        assert_eq!(r["undone"], true);
+        assert_eq!(r["text"], "my answer");
+        assert_eq!(unit_row(&db, &slug, "1.1"), before);
+        assert!(message_ids(&db, &slug).is_empty());
+        assert_eq!(event_count(&db), 0);
+    }
+
+    #[test]
+    fn rewind_ungraded_reply_and_missing_reply() {
+        let db = temp_db();
+        let slug = one_unit_course(&db, 50);
+        let uid = db.get_course_detail(&slug).unwrap()["focus_unit_id"].as_i64();
+        let before = unit_row(&db, &slug, "1.1");
+        let (u, _) = exchange(&db, &slug, uid, None, "");
+        let r = db.rewind_exchange(&slug, u).unwrap();
+        assert_eq!(r["undone"], false);
+        assert_eq!(unit_row(&db, &slug, "1.1"), before);
+        // A message whose reply never arrived.
+        let lone = db.add_message(&slug, "user", "x", "", "", &json!({}), uid).unwrap();
+        let r = db.rewind_exchange(&slug, lone["id"].as_i64().unwrap()).unwrap();
+        assert_eq!(r["removed"], json!([lone["id"]]));
+        assert!(message_ids(&db, &slug).is_empty());
+    }
+
+    #[test]
+    fn rewind_refuses_older_messages_and_other_roles() {
+        let db = temp_db();
+        let slug = one_unit_course(&db, 50);
+        let uid = db.get_course_detail(&slug).unwrap()["focus_unit_id"].as_i64();
+        let (u1, a1) = exchange(&db, &slug, uid, None, "");
+        let (u2, _) = exchange(&db, &slug, uid, None, "");
+        assert!(matches!(db.rewind_exchange(&slug, u1), Err(MessageError::NotLatest)));
+        assert!(matches!(db.rewind_exchange(&slug, a1), Err(MessageError::NotUser)));
+        assert!(matches!(db.rewind_exchange(&slug, 9999), Err(MessageError::MessageNotFound)));
+        assert!(matches!(db.rewind_exchange("nope", u2), Err(MessageError::CourseNotFound)));
+        assert_eq!(message_ids(&db, &slug).len(), 4);
+        db.rewind_exchange(&slug, u2).unwrap();
+        // The earlier exchange is now the latest one.
+        db.rewind_exchange(&slug, u1).unwrap();
+        assert!(message_ids(&db, &slug).is_empty());
+    }
+
+    #[test]
+    fn rewind_refuses_when_a_later_grade_depends_on_it() {
+        let db = temp_db();
+        let slug = adv_course(&db, &[("A", &[20, 20])]);
+        let d = db.get_course_detail(&slug).unwrap();
+        let (id1, id2) = (uid(&d, "1.1"), uid(&d, "1.2"));
+        let (u1, _) = exchange(&db, &slug, Some(id1), Some("1.1"), "correct");
+        let (u2, _) = exchange(&db, &slug, Some(id2), Some("1.2"), "correct");
+        let snap = (unit_row(&db, &slug, "1.1"), unit_row(&db, &slug, "1.2"));
+        assert!(matches!(db.rewind_exchange(&slug, u1), Err(MessageError::GradeLocked)));
+        assert_eq!((unit_row(&db, &slug, "1.1"), unit_row(&db, &slug, "1.2")), snap);
+        assert_eq!(message_ids(&db, &slug).len(), 4);
+        // The newest grade can go, and then the older one is free as well.
+        db.rewind_exchange(&slug, u2).unwrap();
+        db.rewind_exchange(&slug, u1).unwrap();
+        assert!(message_ids(&db, &slug).is_empty());
+    }
+
+    #[test]
+    fn rewind_only_looks_at_its_own_thread() {
+        let db = temp_db();
+        let slug = adv_course(&db, &[("A", &[20, 20])]);
+        let d = db.get_course_detail(&slug).unwrap();
+        let (id1, id2) = (uid(&d, "1.1"), uid(&d, "1.2"));
+        let (u1, _) = exchange(&db, &slug, Some(id1), None, "");
+        exchange(&db, &slug, Some(id2), None, "");
+        db.rewind_exchange(&slug, u1).unwrap();
+        assert_eq!(message_ids(&db, &slug).len(), 2);
+    }
+
+    #[test]
+    fn edit_message_text_changes_only_user_messages() {
+        let db = temp_db();
+        let slug = one_unit_course(&db, 50);
+        let uid = db.get_course_detail(&slug).unwrap()["focus_unit_id"].as_i64();
+        let (u, a) = exchange(&db, &slug, uid, Some("1.1"), "correct");
+        let score = unit_row(&db, &slug, "1.1");
+        let r = db.edit_message_text(&slug, u, "  better answer \n").unwrap();
+        assert_eq!((r["content"].as_str(), r["changed"].as_bool()), (Some("better answer"), Some(true)));
+        let d = db.get_course_detail(&slug).unwrap();
+        let m = d["messages"].as_array().unwrap().iter().find(|m| m["id"].as_i64() == Some(u)).unwrap();
+        assert_eq!(m["content"], "better answer");
+        let meta: Value = serde_json::from_str(m["meta_json"].as_str().unwrap()).unwrap();
+        assert!(meta["edited_at"].is_string());
+        // Same text again is a no-op; the grade and the reply are untouched.
+        assert_eq!(db.edit_message_text(&slug, u, "better answer").unwrap()["changed"], false);
+        assert_eq!(unit_row(&db, &slug, "1.1"), score);
+        assert!(matches!(db.edit_message_text(&slug, a, "x"), Err(MessageError::NotUser)));
+        assert!(matches!(db.edit_message_text(&slug, u, "   "), Err(MessageError::BadText(_))));
+        assert!(matches!(db.edit_message_text(&slug, u, &"x".repeat(MAX_MESSAGE_CHARS + 1)), Err(MessageError::BadText(_))));
+        assert!(matches!(db.edit_message_text(&slug, 9999, "x"), Err(MessageError::MessageNotFound)));
+        assert!(matches!(db.edit_message_text("nope", u, "x"), Err(MessageError::CourseNotFound)));
     }
 
     // ---------- per-unit chat threads ----------

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.4 - 2026-12-16
+
+Added:
+- Messages you sent can be edited. Every message has an Edit button. For the last message of a
+  thread, "Send again" replaces the tutor's reply and takes back its grade, then asks the tutor
+  again with the new text. For older messages, "Save" corrects the text only; replies and grades
+  stay as they are. Edited messages are marked "(edited)". Esc cancels and Ctrl/Cmd+Enter sends.
+- API: `PATCH /api/courses/{slug}/messages/{id}` and `POST /api/courses/{slug}/messages/{id}/rewind`.
+- Messages longer than 20,000 characters are refused.
+
 ## 0.6.3 - 2026-12-16
 
 Fixed:

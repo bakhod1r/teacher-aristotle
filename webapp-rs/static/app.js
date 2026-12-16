@@ -180,6 +180,7 @@ const state = {
   outlineBusy: new Set(), // course slugs whose outline is being generated right now
   splitBusy: new Set(), // "slug:moduleNo" whose units are being generated right now
   undoBusy: new Set(), // course slugs with an undo-grade request in flight
+  editMsg: null, // { slug, id, text, canResend, busy } the learner's message being edited
   sysLines: new Map(), // slug -> [{ afterId, text }] client-only chat lines (not saved by the server), keyed by message id
   masteredUnits: new Set(), // "slug:unitCode" just mastered in this session
   doneModules: new Set(), // "slug:moduleNo" just completed in this session
@@ -1621,6 +1622,67 @@ function unitLabel(u) {
 const BUBBLE_SVG = `<svg class="ico-bubble" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>`;
 const TRASH_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>`;
 
+const EDIT_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path></svg>`;
+
+function parseMeta(m) {
+  try {
+    return JSON.parse(m?.meta_json || "{}") || {};
+  } catch {
+    return {};
+  }
+}
+
+// For each message the learner sent: may it be sent again with new text? That replaces the tutor's reply
+// and takes its grade back, so it is offered only for the last message of the thread on screen, and only
+// when that grade is the newest one. Anything else can still have its text corrected in place.
+function editInfo(c, allMsgs) {
+  const info = new Map();
+  const lastUser = new Map();
+  allMsgs.forEach((m, i) => {
+    if (m.role === "user") lastUser.set(msgThread(m), i);
+  });
+  allMsgs.forEach((m, i) => {
+    if (m.role !== "user" || m.id == null) return;
+    const t = msgThread(m);
+    let canResend = lastUser.get(t) === i && t !== null;
+    if (canResend) {
+      const reply = allMsgs.slice(i + 1).find((x) => msgThread(x) === t);
+      if (reply && reply.role !== "assistant") canResend = false;
+      const meta = parseMeta(reply);
+      const graded = Boolean(meta.score) && !meta.score.undone;
+      if (graded && reply.id !== c.last_grade_message_id) canResend = false;
+      // The new answer goes to the focus unit; a grade that moved the focus on is taken back with it.
+      if (t !== (c.focus_unit_id ?? null) && !(graded && advanceOf(meta))) canResend = false;
+    }
+    info.set(m.id, { canResend });
+  });
+  return info;
+}
+
+function userBubbleHtml(c, m, info, locked) {
+  const ed = state.editMsg;
+  if (ed && ed.slug === c.slug && ed.id === m.id) {
+    const note = ed.canResend
+      ? "Sending it again replaces the tutor's reply and takes back its grade."
+      : "Saves the text only. The tutor's reply and the grades stay as they are.";
+    return `<div class="msg msg-user msg-editing">
+      <label class="sr-only" for="msg-edit-input">Edit your message</label>
+      <textarea id="msg-edit-input" class="msg-edit-input" rows="3" maxlength="20000"${ed.busy ? " disabled" : ""}>${escapeHtml(ed.text)}</textarea>
+      <div class="msg-edit-note">${note}</div>
+      <div class="msg-edit-actions">
+        <button class="btn btn-ghost btn-sm" type="button" data-edit-cancel${ed.busy ? " disabled" : ""}>Cancel</button>
+        <button class="btn btn-secondary btn-sm" type="button" data-edit-save${ed.busy ? " disabled aria-busy=\"true\"" : ""}>${ed.busy ? "Working…" : ed.canResend ? "Send again" : "Save"}</button>
+      </div>
+    </div>`;
+  }
+  const edited = Boolean(parseMeta(m).edited_at);
+  const tools =
+    !locked && m.id != null && info.has(m.id)
+      ? `<div class="msg-tools"><button class="msg-edit-btn" type="button" data-edit-msg="${m.id}" aria-label="Edit this message">${EDIT_SVG}<span>Edit</span></button></div>`
+      : "";
+  return `<div class="msg msg-user">${escapeHtml(m.content).replace(/\n/g, "<br/>")}${edited ? `<span class="msg-edited"> (edited)</span>` : ""}${tools}</div>`;
+}
+
 function threadMessages(c) {
   const msgs = c.messages || [];
   if (chatViewMode(c) === "all") return msgs;
@@ -1767,6 +1829,8 @@ function renderChatMessages() {
   }
 
   const extra = state.sysLines.get(c.slug) || [];
+  const editable = editInfo(c, allMsgs);
+  const editLocked = state.chatPending.has(c.slug) || state.undoBusy.has(c.slug);
   let prevThread = c.focus_unit_id ?? null;
   container.innerHTML = msgs
     .map((m) => {
@@ -1784,7 +1848,7 @@ function renderChatMessages() {
         .map((l) => systemLineHtml(l.text))
         .join("");
       if (m.role === "user") {
-        return `${divider}<div class="msg msg-user">${escapeHtml(m.content).replace(/\n/g, "<br/>")}</div>${tail}`;
+        return `${divider}${userBubbleHtml(c, m, editable, editLocked)}${tail}`;
       }
       let metaObj = {};
       try {
@@ -1819,7 +1883,19 @@ function renderChatMessages() {
       </div>`;
   }
   if (chatAdvanced(c)) container.innerHTML += `<div class="thread-advance">${goButtonHtml(c)}</div>`;
-  container.scrollTop = container.scrollHeight;
+  const editor = state.editMsg && state.editMsg.slug === c.slug ? container.querySelector(".msg-edit-input") : null;
+  if (editor) {
+    editor.style.height = "auto";
+    editor.style.height = `${Math.min(editor.scrollHeight + 2, 320)}px`;
+    if (state.editMsg.focusPending && !state.editMsg.busy) {
+      state.editMsg.focusPending = false;
+      editor.focus();
+      editor.setSelectionRange(editor.value.length, editor.value.length);
+      editor.closest(".msg-editing")?.scrollIntoView({ block: "nearest" });
+    }
+  } else {
+    container.scrollTop = container.scrollHeight;
+  }
 }
 
 // "Check my level" + "Build without a check" buttons; keeps the busy state across re-renders.
@@ -2342,6 +2418,92 @@ async function clearChatThread(mode) {
     showToast(done);
   } catch (err) {
     showToast(err.message, true);
+  }
+}
+
+function openMessageEditor(id) {
+  const c = state.currentCourse;
+  const m = (c?.messages || []).find((x) => x.id === id && x.role === "user");
+  if (!c || !m || state.chatPending.has(c.slug)) return;
+  const info = editInfo(c, c.messages || []).get(id);
+  if (!info) return;
+  state.editMsg = { slug: c.slug, id, text: m.content, canResend: info.canResend, busy: false, focusPending: true };
+  renderChatMessages();
+}
+
+function closeMessageEditor() {
+  if (state.editMsg?.busy) return;
+  state.editMsg = null;
+  if (state.currentCourse) renderChatMessages();
+}
+
+async function saveEditedMessage() {
+  const ed = state.editMsg;
+  const c = state.currentCourse;
+  if (!ed || !c || c.slug !== ed.slug || ed.busy) return;
+  const text = ed.text.trim();
+  const slug = ed.slug;
+  const original = (c.messages || []).find((x) => x.id === ed.id);
+  if (!text) {
+    showToast("Message cannot be empty", true);
+    return;
+  }
+  if (original && original.content.trim() === text) {
+    closeMessageEditor();
+    return;
+  }
+  ed.busy = true;
+  renderChatMessages();
+  const refresh = async () => {
+    try {
+      const fresh = await api(`/api/courses/${encodeURIComponent(slug)}`);
+      if (state.currentCourse?.slug === slug) {
+        state.currentCourse = fresh;
+        renderCourseStudio();
+      }
+    } catch {}
+  };
+  try {
+    if (!ed.canResend) {
+      const res = await api(`/api/courses/${encodeURIComponent(slug)}/messages/${ed.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ content: text }),
+      });
+      state.editMsg = null;
+      if (state.currentCourse?.slug === slug) {
+        state.currentCourse = res.course;
+        renderChatMessages();
+      }
+      showToast("Message updated");
+      return;
+    }
+    const res = await api(`/api/courses/${encodeURIComponent(slug)}/messages/${ed.id}/rewind`, { method: "POST" });
+    const rw = res.rewound || {};
+    state.editMsg = null;
+    const gone = new Set(rw.removed || []);
+    state.sysLines.set(slug, (state.sysLines.get(slug) || []).filter((l) => !gone.has(l.afterId)));
+    const unit = findUnitById(res.course, rw.unit_id);
+    if (rw.undone && unit) {
+      state.masteredUnits.delete(`${slug}:${unit.unit_code}`);
+      state.doneModules.delete(`${slug}:${unit.unit_code.split(".")[0]}`);
+    }
+    if (state.currentCourse?.slug === slug) {
+      state.currentCourse = res.course;
+      renderCourseStudio();
+      if ((res.course.focus_unit_id ?? null) !== (rw.unit_id ?? null) && unit) await focusUnit(unit.unit_code);
+    }
+    loadDashboard().catch(() => {});
+    // On a failed send the text goes back to the chat box, so nothing typed is lost.
+    await sendChatMessage(text);
+  } catch (err) {
+    if (state.editMsg) state.editMsg.busy = false;
+    showToast(err.message, true);
+    if (err.status === 404 || err.status === 409) {
+      state.editMsg = null;
+      await refresh();
+    } else if (state.currentCourse?.slug === slug) {
+      renderChatMessages();
+    }
   }
 }
 
@@ -4390,6 +4552,22 @@ function bindEvents() {
       openCreateModal(addChildBtn.dataset.addChild);
       return;
     }
+    const editBtn = e.target.closest("[data-edit-msg]");
+    if (editBtn) {
+      e.stopPropagation();
+      openMessageEditor(Number(editBtn.dataset.editMsg));
+      return;
+    }
+    if (e.target.closest("[data-edit-cancel]")) {
+      e.stopPropagation();
+      closeMessageEditor();
+      return;
+    }
+    if (e.target.closest("[data-edit-save]")) {
+      e.stopPropagation();
+      saveEditedMessage();
+      return;
+    }
     const undoBtn = e.target.closest("[data-undo-grade]");
     if (undoBtn) {
       e.stopPropagation();
@@ -4488,6 +4666,28 @@ function bindEvents() {
     e.preventDefault();
     const next = e.key === "ArrowRight" || e.key === "End" ? "all" : "unit";
     setChatView(next, { focus: true });
+  });
+
+  // Editing one of your own messages: keep the text in state (the list is redrawn often), Esc cancels,
+  // Ctrl/Cmd+Enter sends. Handled on the list itself so global shortcuts never see these keys.
+  const chatList = $("chat-messages");
+  chatList.addEventListener("input", (e) => {
+    if (!e.target.classList?.contains("msg-edit-input") || !state.editMsg) return;
+    state.editMsg.text = e.target.value;
+    e.target.style.height = "auto";
+    e.target.style.height = `${Math.min(e.target.scrollHeight + 2, 320)}px`;
+  });
+  chatList.addEventListener("keydown", (e) => {
+    if (!e.target.classList?.contains("msg-edit-input")) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMessageEditor();
+    } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      e.stopPropagation();
+      saveEditedMessage();
+    }
   });
 
   // Quick Prompt Chips

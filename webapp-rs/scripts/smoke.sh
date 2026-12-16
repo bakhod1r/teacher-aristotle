@@ -111,6 +111,12 @@ r = score("1.1", "correct")
 before_undo = r["after"]
 code, u = call("POST", f"/api/courses/{slug}/undo-grade", {})
 check("undo restores the previous score", code == 200 and u["undone"]["score_after_undo"] == 0 and u["undone"]["score_before_undo"] == before_undo)
+code, _ = call("PATCH", f"/api/courses/{slug}/messages/999999", {"content": "x"})
+check("editing an unknown message is 404", code == 404, code)
+code, _ = call("PATCH", f"/api/courses/{slug}/messages/999999", {"content": "  "})
+check("editing to an empty text is 400", code == 400, code)
+code, _ = call("POST", f"/api/courses/{slug}/messages/999999/rewind")
+check("sending an unknown message again is 404", code == 404, code)
 adv = None
 for kind in ["check", "check", "apply", "review", "review", "edge", "teachback", "review", "review", "review"]:
     r = score("1.1", "fast", kind=kind)

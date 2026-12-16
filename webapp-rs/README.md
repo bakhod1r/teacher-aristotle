@@ -12,6 +12,7 @@ Features:
 - Pomodoro timer, daily habits and a one-year activity heatmap.
 - Per-task model selection: separate provider and model for tutor chat, planning and everything else.
 - Placement check, edit-course dialog, themes and reading modes.
+- Edit your own messages: correct an older one, or send the last one again with new text.
 - Backups, restore and JSON export from Settings -> Data.
 
 ## Requirements
