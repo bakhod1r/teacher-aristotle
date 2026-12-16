@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.2 - 2026-12-16
+
+Fixed:
+- Tutor replies show `*text*` and `_text_` as italics instead of printing the asterisks or
+  underscores. Markers inside code spans, in arithmetic such as `2 * 3` and inside names such
+  as `snake_case` are left alone.
+
 ## 0.6.1 - 2026-12-14
 
 Added:

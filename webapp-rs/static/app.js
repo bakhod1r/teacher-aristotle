@@ -243,7 +243,7 @@ function applyBionicToHtml(html) {
 
 function renderMarkdown(raw) {
   // Escape first: the model never gets to emit raw HTML. Private-use chars are reserved for placeholders.
-  const src = escapeHtml(String(raw || "").replace(/[]/g, ""));
+  const src = escapeHtml(String(raw || "").replace(/[\uE000-\uE003]/g, ""));
   const blocks = [];
   // Fenced code goes to placeholders so list/heading/inline rules never touch it.
   const text = src.replace(/```([\s\S]*?)```/g, (_, code) => {
@@ -252,8 +252,21 @@ function renderMarkdown(raw) {
     blocks.push(`<pre><code>${cleaned}</code></pre>`);
     return `\n${blocks.length - 1}\n`;
   });
-  const inline = (s) =>
-    s.replace(/`([^`\n]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  // Code spans are parked first, so emphasis rules never reach into them.
+  const inline = (s) => {
+    const codes = [];
+    const t = s
+      .replace(/`([^`\n]+)`/g, (_, code) => {
+        codes.push(code);
+        return `\uE002${codes.length - 1}\uE003`;
+      })
+      .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+      // *italic* and _italic_: the markers must hug the text and not sit inside a word,
+      // so "2 * 3 * 4" and snake_case_names stay as they are.
+      .replace(/(^|[^*\w])\*(?![\s*])([^*\n]*[^*\s])\*(?![*\w])/g, "$1<em>$2</em>")
+      .replace(/(^|[^\w])_(?![\s_])([^_\n]*[^_\s])_(?!\w)/g, "$1<em>$2</em>");
+    return t.replace(/\uE002(\d+)\uE003/g, (_, i) => `<code>${codes[Number(i)]}</code>`);
+  };
 
   const out = [];
   let para = [];
