@@ -241,80 +241,188 @@ function applyBionicToHtml(html) {
   return tpl.innerHTML;
 }
 
+// Markdown subset for tutor replies. The text is escaped first, so the model can never emit raw
+// HTML; every tag below is produced by this function. Private-use characters (U+E000-U+E003) are
+// reserved for placeholders and removed from the input.
 function renderMarkdown(raw) {
-  // Escape first: the model never gets to emit raw HTML. Private-use chars are reserved for placeholders.
-  const src = escapeHtml(String(raw || "").replace(/[\uE000-\uE003]/g, ""));
+  const src = escapeHtml(String(raw || "").replace(/[-]/g, ""));
   const blocks = [];
-  // Fenced code goes to placeholders so list/heading/inline rules never touch it.
+  // Fenced code goes to placeholders so no other rule ever touches it.
   const text = src.replace(/```([\s\S]*?)```/g, (_, code) => {
-    const cleaned = code.replace(/^[a-zA-Z0-9_-]+\n/, "");
+    const cleaned = code.replace(/^[a-zA-Z0-9_+#.-]*\n/, "");
     if (!cleaned.trim()) return "\n";
     blocks.push(`<pre><code>${cleaned}</code></pre>`);
     return `\n${blocks.length - 1}\n`;
   });
-  // Code spans are parked first, so emphasis rules never reach into them.
-  const inline = (s) => {
-    const codes = [];
-    const t = s
-      .replace(/`([^`\n]+)`/g, (_, code) => {
-        codes.push(code);
-        return `\uE002${codes.length - 1}\uE003`;
-      })
-      .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-      // *italic* and _italic_: the markers must hug the text and not sit inside a word,
-      // so "2 * 3 * 4" and snake_case_names stay as they are.
+
+  // ----- inline: code, links, bold, strike, italic -----
+  const emphasis = (s) =>
+    s
+      .replace(/\*\*(?=\S)(.+?)\*\*(?!\*)/g, "<strong>$1</strong>")
+      .replace(/(^|[^_\w])__(?=\S)(.+?)__(?![_\w])/g, "$1<strong>$2</strong>")
+      .replace(/~~(?=\S)([^~\n]+?)~~/g, "<del>$1</del>")
+      // The marker must hug the text and not sit inside a word: "2 * 3 * 4" and snake_case stay.
       .replace(/(^|[^*\w])\*(?![\s*])([^*\n]*[^*\s])\*(?![*\w])/g, "$1<em>$2</em>")
       .replace(/(^|[^\w])_(?![\s_])([^_\n]*[^_\s])_(?!\w)/g, "$1<em>$2</em>");
-    return t.replace(/\uE002(\d+)\uE003/g, (_, i) => `<code>${codes[Number(i)]}</code>`);
+  const inline = (s) => {
+    const parked = [];
+    const park = (html) => `${parked.push(html) - 1}`;
+    let t = s.replace(/`([^`\n]+)`/g, (_, code) => park(`<code>${code}</code>`));
+    // Only http(s) links; everything else stays as text. The URL is already escaped.
+    t = t.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) =>
+      park(`<a href="${url}" target="_blank" rel="noopener noreferrer">${emphasis(label)}</a>`)
+    );
+    t = t.replace(/(^|[\s(])(https?:\/\/[^\s<\uE002\uE003]*[^\s<).,;:!?\uE002\uE003])/g, (_, lead, url) =>
+      lead + park(`<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`)
+    );
+    t = emphasis(t);
+    for (let i = 0; i < 3 && t.includes(""); i++) {
+      t = t.replace(/(\d+)/g, (_, n) => parked[Number(n)]);
+    }
+    return t;
   };
 
+  // ----- blocks -----
   const out = [];
   let para = [];
-  let list = null; // { tag, start, items }
+  let quote = null; // array of lines, "" separates paragraphs
+  let list = null; // { stack: [{ indent, list: { tag, start, items } }] }
+
   const flushPara = () => {
     if (para.length) out.push(`<p>${para.join("<br/>")}</p>`);
     para = [];
   };
-  const flushList = () => {
-    if (list) {
-      const attr = list.tag === "ol" && list.start !== 1 ? ` start="${list.start}"` : "";
-      out.push(`<${list.tag}${attr}>${list.items.map((i) => `<li>${i}</li>`).join("")}</${list.tag}>`);
+  const flushQuote = () => {
+    if (!quote) return;
+    const paras = [];
+    let cur = [];
+    for (const l of quote) {
+      if (l === "") {
+        if (cur.length) paras.push(cur);
+        cur = [];
+      } else cur.push(inline(l));
     }
+    if (cur.length) paras.push(cur);
+    out.push(`<blockquote>${paras.map((p) => `<p>${p.join("<br/>")}</p>`).join("")}</blockquote>`);
+    quote = null;
+  };
+  const renderList = (l) => {
+    const attr = l.tag === "ol" && l.start !== 1 ? ` start="${l.start}"` : "";
+    const items = l.items
+      .map((it) => `<li${it.task ? ' class="task"' : ""}>${it.html}${it.sub ? renderList(it.sub) : ""}</li>`)
+      .join("");
+    return `<${l.tag}${attr}>${items}</${l.tag}>`;
+  };
+  const flushList = () => {
+    if (list) out.push(renderList(list.stack[0].list));
     list = null;
   };
-  const addItem = (tag, start, content) => {
+  const flushAll = () => {
     flushPara();
-    if (list && list.tag !== tag) flushList();
-    if (!list) list = { tag, start, items: [] };
-    list.items.push(inline(content));
+    flushQuote();
+    flushList();
+  };
+  const itemHtml = (content) => {
+    const m = /^\[( |x|X)\] +(.*)$/.exec(content);
+    if (!m) return { html: inline(content), task: false };
+    const done = m[1] !== " ";
+    const box = `<span class="task-box" role="img" aria-label="${done ? "done" : "not done"}">${done ? "☑" : "☐"}</span> `;
+    return { html: box + inline(m[2]), task: true };
+  };
+  const addItem = (indent, tag, start, content) => {
+    flushPara();
+    flushQuote();
+    if (list && list.stack.length === 1 && list.stack[0].list.tag !== tag && indent <= list.stack[0].indent) flushList();
+    if (!list) list = { stack: [{ indent, list: { tag, start, items: [] } }] };
+    const st = list.stack;
+    while (st.length > 1 && indent < st[st.length - 1].indent) st.pop();
+    let top = st[st.length - 1];
+    if (indent > top.indent && top.list.items.length) {
+      const sub = { tag, start, items: [] };
+      top.list.items[top.list.items.length - 1].sub = sub;
+      top = { indent, list: sub };
+      st.push(top);
+    }
+    top.list.items.push(itemHtml(content));
   };
 
-  for (const line of text.split("\n")) {
+  const splitRow = (line) => {
+    let t = line.trim();
+    if (t.startsWith("|")) t = t.slice(1);
+    if (t.endsWith("|") && !t.endsWith("\\|")) t = t.slice(0, -1);
+    const cells = [];
+    let cur = "";
+    for (const part of t.split("|")) {
+      if (cur) cur += "|" + part;
+      else cur = part;
+      if (cur.endsWith("\\")) {
+        cur = cur.slice(0, -1);
+        continue;
+      }
+      cells.push(cur.trim());
+      cur = "";
+    }
+    if (cur) cells.push(cur.trim());
+    return cells;
+  };
+  const SEP_ROW = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     const trimmed = line.trim();
+    const indent = line.length - line.replace(/^[ \t]+/, "").length + (line.match(/^\t+/) || [""])[0].length * 3;
     let m;
     if (!trimmed) {
-      flushPara();
-      flushList();
+      flushAll();
     } else if ((m = /^(\d+)$/.exec(trimmed))) {
-      flushPara();
-      flushList();
+      flushAll();
       out.push(m[0]);
-    } else if ((m = /^(#{1,3}) (.+)$/.exec(trimmed))) {
+    } else if ((m = /^(#{1,6})\s+(.+?)(?:\s+#+)?$/.exec(trimmed))) {
+      flushAll();
+      const tag = m[1].length <= 2 ? "h2" : "h3";
+      out.push(`<${tag}>${inline(m[2])}</${tag}>`);
+    } else if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed.replace(/\s+/g, ""))) {
+      flushAll();
+      out.push("<hr/>");
+    } else if ((m = /^&gt; ?(.*)$/.exec(trimmed))) {
       flushPara();
       flushList();
-      out.push(`<${m[1].length === 3 ? "h3" : "h2"}>${inline(m[2])}</${m[1].length === 3 ? "h3" : "h2"}>`);
-    } else if ((m = /^[-*] +(.+)$/.exec(trimmed))) {
-      addItem("ul", 1, m[1]);
-    } else if ((m = /^(\d{1,9})[.)] +(.+)$/.exec(trimmed))) {
-      addItem("ol", Number(m[1]), m[2]);
+      (quote = quote || []).push(m[1].trim());
+    } else if (trimmed.includes("|") && i + 1 < lines.length && SEP_ROW.test(lines[i + 1]) && lines[i + 1].includes("|")) {
+      flushAll();
+      const head = splitRow(trimmed);
+      const aligns = splitRow(lines[i + 1]).map((c) => (/^:-+:$/.test(c) ? "center" : /-:$/.test(c) ? "right" : /^:-/.test(c) ? "left" : ""));
+      const rows = [];
+      let j = i + 2;
+      while (j < lines.length && lines[j].trim() && lines[j].includes("|") && !/^/.test(lines[j].trim())) {
+        rows.push(splitRow(lines[j]));
+        j++;
+      }
+      const cell = (tag, c, k) => `<${tag}${aligns[k] ? ` style="text-align:${aligns[k]}"` : ""}>${inline(c || "")}</${tag}>`;
+      const thead = `<thead><tr>${head.map((c, k) => cell("th", c, k)).join("")}</tr></thead>`;
+      const tbody = rows.length
+        ? `<tbody>${rows.map((r) => `<tr>${head.map((_, k) => cell("td", r[k], k)).join("")}</tr>`).join("")}</tbody>`
+        : "";
+      out.push(`<div class="md-table"><table>${thead}${tbody}</table></div>`);
+      i = j - 1;
+    } else if ((m = /^[ \t]*[-*+•] +(.+)$/.exec(line))) {
+      addItem(indent, "ul", 1, m[1].trim());
+    } else if ((m = /^[ \t]*(\d{1,9})[.)] +(.+)$/.exec(line))) {
+      addItem(indent, "ol", Number(m[1]), m[2].trim());
+    } else if (list && indent >= 2 && !para.length) {
+      // A wrapped line that belongs to the last list item.
+      const st = list.stack;
+      const items = st[st.length - 1].list.items;
+      items[items.length - 1].html += `<br/>${inline(trimmed)}`;
     } else {
+      flushQuote();
       flushList();
       para.push(inline(trimmed));
     }
   }
-  flushPara();
-  flushList();
-  const html = out.join("").replace(/(\d+)/g, (_, i) => blocks[Number(i)] || "");
+  flushAll();
+  const html = out.join("").replace(/(\d+)/g, (_, n) => blocks[Number(n)] || "");
   return applyBionicToHtml(html);
 }
 

@@ -62,6 +62,7 @@ same list on every push and pull request.
 
 ```bash
 node --check static/app.js
+node scripts/markdown-test.js
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release

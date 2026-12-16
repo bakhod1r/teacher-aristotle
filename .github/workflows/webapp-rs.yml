@@ -28,6 +28,8 @@ jobs:
           node-version: 22
       - name: Check frontend syntax
         run: node --check static/app.js
+      - name: Markdown renderer tests
+        run: node scripts/markdown-test.js
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
       - name: Unit tests

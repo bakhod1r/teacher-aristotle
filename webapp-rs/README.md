@@ -261,6 +261,7 @@ Contribution rules and the pull request checklist are in [../CONTRIBUTING.md](..
 cargo test
 cargo clippy --all-targets -- -D warnings
 node --check static/app.js
+node scripts/markdown-test.js
 cargo build --release && scripts/smoke.sh
 ```
 
@@ -271,7 +272,7 @@ Layout:
 - `Cargo.toml`: package `teacher-aristotle-web`, dependencies.
 - `src/main.rs`: CLI parsing, HTTP routes, the Host/Origin guard, backup and export endpoints.
 - `src/sync.rs`: Git sync (JSON export files, git commands, restore from the repository).
-- `scripts/`: `install-macos.sh` and `smoke.sh`.
+- `scripts/`: `install-macos.sh`, `smoke.sh` and `markdown-test.js` (tests of the chat Markdown renderer).
 - `src/db.rs`: SQLite schema and migrations, scoring engine, courses, habits, Pomodoro, dashboard, legacy JSON import.
 - `src/ai.rs`: provider detection, key lookup, Gemini, Claude CLI and Claude API calls, prompts, placement and level checks.
 - `src/backup.rs`: backups, retention, restore, JSON export.

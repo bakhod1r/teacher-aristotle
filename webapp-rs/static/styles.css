@@ -3946,6 +3946,24 @@ html[data-rmargin="5"] { --reading-measure: 100%; }
 .msg-body ul, .msg-body ol { margin: 0 0 8px; padding-left: 22px; }
 .msg-body li { margin: 2px 0; }
 .msg-body li:last-child { margin-bottom: 0; }
+.msg-body li > ul, .msg-body li > ol { margin: 2px 0 0; }
+.msg-body li.task { list-style: none; margin-left: -18px; }
+.msg-body .task-box { color: var(--color-primary); }
+.msg-body blockquote {
+  margin: 8px 0;
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid var(--color-border);
+  color: var(--color-muted-foreground);
+}
+.msg-body blockquote p { margin-bottom: 4px; }
+.msg-body hr { border: 0; border-top: 1px solid var(--color-border-subtle); margin: 12px 0; }
+.msg-body a { color: var(--color-primary); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
+.msg-body a:hover { color: var(--color-primary-hover); }
+.msg-body del { opacity: 0.7; }
+.msg-body .md-table { overflow-x: auto; margin: 8px 0; max-width: 100%; }
+.msg-body table { border-collapse: collapse; font-size: 13.5px; min-width: 100%; }
+.msg-body th, .msg-body td { border: 1px solid var(--color-border-subtle); padding: 6px 10px; text-align: left; vertical-align: top; }
+.msg-body th { background: var(--color-muted); font-weight: 700; white-space: nowrap; }
 
 
 .course-noutline {

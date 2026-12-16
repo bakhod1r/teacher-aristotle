@@ -1,6 +1,6 @@
 [package]
 name = "teacher-aristotle-web"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2024"
 description = "Teacher Aristotle — Mastery Learning Studio (Rust + SQLite + Gemini/Claude)"
 

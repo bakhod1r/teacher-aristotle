@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.3 - 2026-12-16
+
+Fixed:
+- The chat shows more of the Markdown that models write instead of printing it raw: tables,
+  links (`http` and `https` only, opened in a new tab), block quotes, horizontal rules,
+  `~~strike~~`, `__bold__`, headings of any level, `•` bullets, nested lists, task lists
+  and bold text that contains a `*`. Bare web addresses become links.
+- A fenced code block without a language no longer starts with an empty line.
+
+Added:
+- `scripts/markdown-test.js`, run in CI: checks the renderer's output and fuzzes it so that
+  only the tags the renderer itself produces can appear.
+
 ## 0.6.2 - 2026-12-16
 
 Fixed:

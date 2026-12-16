@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "teacher-aristotle-web"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "axum",
  "chrono",
