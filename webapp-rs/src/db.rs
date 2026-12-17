@@ -1235,6 +1235,184 @@ impl AristotleDB {
         Ok(n > 0)
     }
 
+    // ---------- Catalog: nested catalogs holding course outlines ----------
+
+    fn catalog_init(conn: &Connection) -> Result<(), String> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS catalogs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                parent_id INTEGER,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS catalog_courses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                catalog_id INTEGER NOT NULL,
+                topic TEXT NOT NULL,
+                goal TEXT NOT NULL DEFAULT '',
+                modules_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| e.to_string())?;
+        // Manual order among sibling catalogs; older databases get the column added once.
+        let has_position = conn
+            .prepare("SELECT 1 FROM pragma_table_info('catalogs') WHERE name = 'position'")
+            .and_then(|mut st| st.exists([]))
+            .map_err(|e| e.to_string())?;
+        if !has_position {
+            conn.execute_batch(
+                "ALTER TABLE catalogs ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+                 UPDATE catalogs SET position = id;",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Puts sibling catalogs in the given order. All ids must exist and share one parent.
+    pub fn catalog_reorder(&self, ids: &[i64]) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        Self::catalog_init(&conn)?;
+        if ids.is_empty() {
+            return Err("No catalogs given".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut parent: Option<Option<i64>> = None;
+        for id in ids {
+            if !seen.insert(*id) {
+                return Err("Duplicate catalog id".into());
+            }
+            let p: Option<i64> = conn
+                .query_row("SELECT parent_id FROM catalogs WHERE id = ?1", params![id], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Catalog not found".to_string())?;
+            match parent {
+                None => parent = Some(p),
+                Some(q) if q != p => return Err("Catalogs must share the same parent".into()),
+                _ => {}
+            }
+        }
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        for (i, id) in ids.iter().enumerate() {
+            tx.execute("UPDATE catalogs SET position = ?1 WHERE id = ?2", params![i as i64, id])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// All catalogs (flat, with `parent_id`) and all catalog courses (with `catalog_id`).
+    pub fn catalog_list(&self) -> Value {
+        let Ok(conn) = self.conn.lock() else { return json!({ "catalogs": [], "courses": [] }) };
+        if Self::catalog_init(&conn).is_err() {
+            return json!({ "catalogs": [], "courses": [] });
+        }
+        let catalogs: Vec<Value> = conn
+            .prepare("SELECT id, name, parent_id FROM catalogs ORDER BY position ASC, id ASC")
+            .and_then(|mut st| {
+                st.query_map([], |r| {
+                    Ok(json!({ "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "parent_id": r.get::<_, Option<i64>>(2)? }))
+                })
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        let courses: Vec<Value> = conn
+            .prepare("SELECT id, catalog_id, topic, goal, modules_json FROM catalog_courses ORDER BY id ASC")
+            .and_then(|mut st| {
+                st.query_map([], |r| {
+                    let mj: String = r.get(4)?;
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "catalog_id": r.get::<_, i64>(1)?,
+                        "topic": r.get::<_, String>(2)?,
+                        "goal": r.get::<_, String>(3)?,
+                        "modules": serde_json::from_str::<Value>(&mj).unwrap_or_else(|_| json!([])),
+                    }))
+                })
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        json!({ "catalogs": catalogs, "courses": courses })
+    }
+
+    pub fn catalog_create(&self, name: &str, parent_id: Option<i64>) -> Result<Value, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        Self::catalog_init(&conn)?;
+        if let Some(pid) = parent_id {
+            let ok: bool = conn
+                .query_row("SELECT 1 FROM catalogs WHERE id = ?1", params![pid], |_| Ok(true))
+                .optional()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(false);
+            if !ok {
+                return Err("Parent catalog not found".into());
+            }
+        }
+        conn.execute(
+            "INSERT INTO catalogs(name, parent_id, created_at, position)
+             VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(position), 0) + 1 FROM catalogs WHERE parent_id IS ?2))",
+            params![name, parent_id, now_iso()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(json!({ "id": conn.last_insert_rowid(), "name": name, "parent_id": parent_id }))
+    }
+
+    /// Deletes a catalog with every catalog inside it and all their courses.
+    pub fn catalog_delete(&self, id: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        Self::catalog_init(&conn)?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let mut ids = vec![id];
+        let mut i = 0;
+        while i < ids.len() {
+            let kids: Vec<i64> = tx
+                .prepare("SELECT id FROM catalogs WHERE parent_id = ?1")
+                .and_then(|mut st| st.query_map(params![ids[i]], |r| r.get::<_, i64>(0)).map(|r| r.flatten().collect()))
+                .map_err(|e| e.to_string())?;
+            ids.extend(kids);
+            i += 1;
+        }
+        let mut removed = 0;
+        for cid in &ids {
+            tx.execute("DELETE FROM catalog_courses WHERE catalog_id = ?1", params![cid])
+                .map_err(|e| e.to_string())?;
+            removed += tx
+                .execute("DELETE FROM catalogs WHERE id = ?1", params![cid])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(removed > 0)
+    }
+
+    pub fn catalog_course_add(&self, catalog_id: i64, topic: &str, goal: &str, modules: &Value) -> Result<Value, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        Self::catalog_init(&conn)?;
+        let ok: bool = conn
+            .query_row("SELECT 1 FROM catalogs WHERE id = ?1", params![catalog_id], |_| Ok(true))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(false);
+        if !ok {
+            return Err("Catalog not found".into());
+        }
+        conn.execute(
+            "INSERT INTO catalog_courses(catalog_id, topic, goal, modules_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![catalog_id, topic, goal, modules.to_string(), now_iso()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(json!({ "id": conn.last_insert_rowid(), "catalog_id": catalog_id, "topic": topic, "goal": goal, "modules": modules }))
+    }
+
+    pub fn catalog_course_delete(&self, id: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        Self::catalog_init(&conn)?;
+        let n = conn
+            .execute("DELETE FROM catalog_courses WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
     pub fn get_course_detail(&self, slug: &str) -> Option<Value> {
         self.course_detail_inner(slug, true)
     }

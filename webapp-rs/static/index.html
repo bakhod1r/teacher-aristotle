@@ -51,13 +51,26 @@
           </svg>
           <span>Dashboard</span>
         </button>
+        <button id="nav-catalog" class="nav-item" type="button">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+          </svg>
+          <span>Catalog</span>
+        </button>
       </nav>
 
       <div class="sidebar-section-label">
+        <span>Catalogs</span>
+        <span id="sidebar-catalog-count" class="count-pill">0</span>
+      </div>
+      <div id="sidebar-catalogs" class="sidebar-catalogs" role="tree"></div>
+
+      <div class="sidebar-section-label" hidden>
         <span>Courses</span>
         <span id="sidebar-course-count" class="count-pill">0</span>
       </div>
-      <div id="sidebar-courses" class="sidebar-courses" role="list"></div>
+      <div id="sidebar-courses" class="sidebar-courses" role="list" hidden></div>
 
       <div class="sidebar-footer">
         <button id="provider-status-pill" class="provider-pill" type="button" aria-label="Configure AI Provider">
@@ -587,6 +600,60 @@
           <button id="btn-dg-primary" class="btn btn-primary" type="submit">Start</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- MODAL: COURSE CATALOG -->
+  <div id="modal-catalog" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-catalog-title">
+    <div class="modal modal-catalog">
+      <div class="modal-header">
+        <h2 id="modal-catalog-title">Course catalog</h2>
+        <button class="icon-btn modal-close" type="button" data-close="modal-catalog" aria-label="Close">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <p class="field-hint catalog-intro">Open a catalog to work inside it. Catalogs hold other catalogs and course outlines. "Add" puts an outline into your courses with all modules and units, then a short level check follows.</p>
+      <div class="catalog-toolbar">
+        <button id="btn-catalog-new" class="btn btn-ghost" type="button" aria-expanded="false" aria-controls="form-catalog">+ New catalog</button>
+        <button id="btn-catalog-course-new" class="btn btn-ghost hidden" type="button" aria-expanded="false" aria-controls="form-catalog-course">+ Add course</button>
+        <button id="btn-catalog-del" class="btn btn-ghost hidden" type="button">Delete this catalog</button>
+      </div>
+      <nav id="catalog-crumbs" class="catalog-crumbs" aria-label="Catalog location"></nav>
+      <form id="form-catalog" class="modal-form catalog-form hidden" novalidate>
+        <div class="field">
+          <label for="cat-name">Catalog name</label>
+          <input id="cat-name" type="text" maxlength="80" required autocomplete="off" placeholder="e.g. Computer Science" />
+        </div>
+        <div id="cat-error" class="field-error hidden" role="alert"></div>
+        <div class="modal-footer">
+          <button id="btn-catalog-cancel" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="btn-catalog-save" class="btn btn-primary" type="submit">Create catalog</button>
+        </div>
+      </form>
+      <form id="form-catalog-course" class="modal-form catalog-form hidden" novalidate>
+        <div class="field">
+          <label for="cc-topic">Course name</label>
+          <input id="cc-topic" type="text" maxlength="120" required autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="cc-goal">Goal (optional)</label>
+          <input id="cc-goal" type="text" maxlength="300" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="cc-outline">Outline</label>
+          <textarea id="cc-outline" rows="8" placeholder="Module name&#10;- First unit&#10;- Second unit&#10;&#10;Next module&#10;- Unit"></textarea>
+          <span class="field-hint">A line without a dash starts a module. Lines starting with "-" are its units.</span>
+        </div>
+        <div id="cc-error" class="field-error hidden" role="alert"></div>
+        <div class="modal-footer">
+          <button id="btn-cc-cancel" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="btn-cc-save" class="btn btn-primary" type="submit">Save course</button>
+        </div>
+      </form>
+      <div id="catalog-list" class="catalog-list"></div>
     </div>
   </div>
 

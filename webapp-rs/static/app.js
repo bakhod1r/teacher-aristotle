@@ -159,6 +159,7 @@ const state = {
   providers: null,
   currentCourse: null,
   collapsedCourses: loadCollapsedCourses(),
+  openCatalogs: null, // Set of open catalog ids (accordion); null = not initialised yet
   chatPending: new Map(), // slug -> { text, unitId, unitCode } of the request in flight (one per course)
   chatDrafts: new Map(), // `${slug}:${unitId}` -> unsent text of the chat box (one per thread)
   chatView: new Map(), // slug -> "unit" | "all" (default "unit")
@@ -739,9 +740,19 @@ async function loadProviders() {
   renderProviderStatus();
 }
 
+async function loadCatalog() {
+  try {
+    state.catalog = await api("/api/catalog");
+  } catch {
+    state.catalog = state.catalog || { catalogs: [], courses: [] };
+  }
+  renderSidebarCatalogs();
+}
+
 async function loadDashboard() {
   state.dashboard = await api("/api/dashboard");
   renderSidebarCourses();
+  renderSidebarCatalogs();
   renderDashboard();
   loadActivity();
 }
@@ -1189,6 +1200,176 @@ function renderSidebarCourses() {
   };
   list.innerHTML = tree.roots.map(renderNode).join("");
   list.scrollTop = scrollTop;
+}
+
+// ---------- Sidebar catalogs ----------
+
+const sbAdding = new Set();
+
+function renderSidebarCatalogs() {
+  const list = $("sidebar-catalogs");
+  if (!list) return;
+  const cat = state.catalog || { catalogs: [], courses: [] };
+  $("sidebar-catalog-count").textContent = String(cat.catalogs.length);
+  if (!cat.catalogs.length) {
+    list.innerHTML = `<div class="sb-empty">No catalogs yet.</div>`;
+    return;
+  }
+  if (!state.openCatalogs) {
+    const first = cat.catalogs.find((c) => c.parent_id == null);
+    state.openCatalogs = new Set(first ? [first.id] : []);
+  }
+  const bySlug = new Map((state.dashboard?.courses || []).map((c) => [String(c.topic || "").trim().toLowerCase(), c]));
+  const kids = new Map();
+  for (const c of cat.catalogs) {
+    const k = c.parent_id ?? 0;
+    if (!kids.has(k)) kids.set(k, []);
+    kids.get(k).push(c);
+  }
+  const target = (h) => Number(h.target) || 80;
+  const outline = (c) => {
+    const have = bySlug.get(c.topic.trim().toLowerCase());
+    const name = escapeHtml(c.topic);
+    const active = have && have.slug === state.currentCourse?.slug;
+    let meta = `<span class="sb-meta sb-meta-new">Add</span>`;
+    let bar = "";
+    if (have) {
+      const pct = rollupOf(have);
+      meta = have.needs_outline
+        ? `<span class="sb-meta sb-meta-new">New</span>`
+        : `<span class="sb-meta ${pct >= target(have) ? "sb-meta-hit" : ""}">${pct}%</span>`;
+      bar = have.needs_outline ? "" : `<span class="sb-bar" aria-hidden="true"><span style="width:${pct}%"></span></span>`;
+    }
+    return `<div class="sb-node"><div class="sb-row ${active ? "active" : ""}">
+      <span class="sb-toggle-spacer" aria-hidden="true"></span>
+      <button class="sb-item ${active ? "active" : ""}" type="button" data-sbcat-add="${c.id}" title="${have ? "Open" : "Add to my courses"}: ${name}">
+        <span class="sb-line"><span class="sb-title">${name}</span><span class="sb-meta-slot">${meta}</span></span>
+        ${bar}
+      </button></div></div>`;
+  };
+  // Average progress of the added courses anywhere inside a catalog.
+  const stats = (id) => {
+    let sum = 0, n = 0, total = 0;
+    const walk = (cid) => {
+      for (const x of cat.courses) {
+        if (x.catalog_id !== cid) continue;
+        total++;
+        const h = bySlug.get(x.topic.trim().toLowerCase());
+        if (h && !h.needs_outline) sum += rollupOf(h), n++;
+      }
+      for (const k of kids.get(cid) || []) walk(k.id);
+    };
+    walk(id);
+    return { pct: n ? Math.round(sum / n) : null, total };
+  };
+  const folder = (c) => {
+    const open = state.openCatalogs.has(c.id);
+    const name = escapeHtml(c.name);
+    const subs = kids.get(c.id) || [];
+    const own = cat.courses.filter((x) => x.catalog_id === c.id);
+    const st = stats(c.id);
+    const word = `${st.total} course${st.total === 1 ? "" : "s"}`;
+    const meta = `<span class="sb-meta" title="${word}">${st.total}${st.pct == null ? "" : ` \u00b7 ${st.pct}%`}</span>`;
+    const bar = st.pct == null ? "" : `<span class="sb-bar" aria-hidden="true"><span style="width:${st.pct}%"></span></span>`;
+    const empty = !subs.length && !own.length ? `<div class="sb-empty">No courses in this catalog</div>` : "";
+    const inner = open ? `<div class="sb-kids">${subs.map(folder).join("")}${own.map(outline).join("")}${empty}</div>` : "";
+    return `<div class="sb-node"><div class="sb-row sb-row-cat" draggable="true" data-sbcat-drag="${c.id}">
+      <button class="sb-toggle ${open ? "open" : ""}" type="button" data-sbcat-toggle="${c.id}" aria-expanded="${open}" aria-label="${open ? "Collapse" : "Expand"} ${name}">${SB_ICONS.chevron}</button>
+      <button class="sb-item" type="button" data-sbcat-toggle="${c.id}" title="${name} (Alt+Up/Down or drag to reorder)">
+        <span class="sb-line"><span class="sb-title">${name}</span><span class="sb-meta-slot sb-meta-slot-wide">${meta}</span></span>
+        ${bar}
+      </button></div>${inner}</div>`;
+  };
+  list.innerHTML = (kids.get(0) || []).map(folder).join("");
+}
+
+// Reorder sibling catalogs. `beforeId` null = move to the end of the siblings.
+async function reorderCatalog(id, beforeId) {
+  const all = state.catalog.catalogs;
+  const me = all.find((c) => c.id === id);
+  if (!me || id === beforeId) return;
+  const parent = me.parent_id ?? null;
+  const sibs = all.filter((c) => (c.parent_id ?? null) === parent);
+  const next = sibs.filter((c) => c.id !== id);
+  const at = beforeId == null ? next.length : next.findIndex((c) => c.id === beforeId);
+  if (at < 0) return;
+  next.splice(at, 0, me);
+  if (next.every((c, i) => c === sibs[i])) return;
+  // Keep the flat list consistent: fill the siblings' slots in the new order.
+  let k = 0;
+  state.catalog.catalogs = all.map((c) => ((c.parent_id ?? null) === parent ? next[k++] : c));
+  renderSidebarCatalogs();
+  if (!$("modal-catalog").classList.contains("hidden")) renderCatalog();
+  try {
+    await api("/api/catalog/reorder", { method: "POST", body: JSON.stringify({ ids: next.map((c) => c.id) }) });
+  } catch (err) {
+    showToast(err.message, true);
+    await loadCatalog();
+  }
+}
+
+function clearCatalogDropMarks() {
+  document.querySelectorAll(".sb-drop-before, .sb-drop-after, .sb-dragging").forEach((el) => el.classList.remove("sb-drop-before", "sb-drop-after", "sb-dragging"));
+}
+
+function setupCatalogReorder() {
+  const root = $("sidebar-catalogs");
+  let dragId = null;
+  const siblingsOf = (id) => {
+    const me = state.catalog.catalogs.find((c) => c.id === id);
+    return state.catalog.catalogs.filter((c) => (c.parent_id ?? null) === (me?.parent_id ?? null));
+  };
+  root.addEventListener("dragstart", (e) => {
+    const row = e.target.closest?.("[data-sbcat-drag]");
+    if (!row) return;
+    dragId = Number(row.dataset.sbcatDrag);
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", String(dragId));
+    row.classList.add("sb-dragging");
+  });
+  root.addEventListener("dragover", (e) => {
+    const row = e.target.closest?.("[data-sbcat-drag]");
+    if (dragId == null || !row) return;
+    const id = Number(row.dataset.sbcatDrag);
+    if (id === dragId || !siblingsOf(dragId).some((c) => c.id === id)) return; // only among siblings
+    e.preventDefault();
+    const r = row.getBoundingClientRect();
+    const after = e.clientY > r.top + r.height / 2;
+    document.querySelectorAll(".sb-drop-before, .sb-drop-after").forEach((el) => el.classList.remove("sb-drop-before", "sb-drop-after"));
+    row.classList.add(after ? "sb-drop-after" : "sb-drop-before");
+  });
+  root.addEventListener("drop", (e) => {
+    const row = e.target.closest?.("[data-sbcat-drag]");
+    if (dragId == null || !row) return;
+    e.preventDefault();
+    const id = Number(row.dataset.sbcatDrag);
+    const after = row.classList.contains("sb-drop-after");
+    const sibs = siblingsOf(dragId);
+    const i = sibs.findIndex((c) => c.id === id);
+    const beforeId = after ? (sibs[i + 1]?.id ?? null) : id;
+    const moving = dragId;
+    dragId = null;
+    clearCatalogDropMarks();
+    if (i >= 0) reorderCatalog(moving, beforeId === moving ? (sibs[i + 2]?.id ?? null) : beforeId);
+  });
+  root.addEventListener("dragend", () => {
+    dragId = null;
+    clearCatalogDropMarks();
+  });
+  // Keyboard: Alt+ArrowUp / Alt+ArrowDown on a focused catalog moves it one step.
+  root.addEventListener("keydown", (e) => {
+    if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+    const btn = e.target.closest?.("button.sb-item[data-sbcat-toggle]");
+    if (!btn) return;
+    e.preventDefault();
+    const id = Number(btn.dataset.sbcatToggle);
+    const sibs = siblingsOf(id);
+    const i = sibs.findIndex((c) => c.id === id);
+    const j = e.key === "ArrowUp" ? i - 1 : i + 1;
+    if (j < 0 || j >= sibs.length) return;
+    const beforeId = e.key === "ArrowUp" ? sibs[j].id : (sibs[j + 1]?.id ?? null);
+    reorderCatalog(id, beforeId).then(() => root.querySelector(`button.sb-item[data-sbcat-toggle="${id}"]`)?.focus());
+  });
 }
 
 // ---------- Sidebar course menu (single shared popover) ----------
@@ -2689,6 +2870,261 @@ async function splitModule(slug, moduleNo, { focus = false, name = "" } = {}) {
   }
 }
 
+// ---------- Catalog ----------
+
+async function openCatalogModal() {
+  $("modal-catalog").classList.remove("hidden");
+  state.catalogAt = 0;
+  $("catalog-list").textContent = "Loading...";
+  try {
+    state.catalog = await api("/api/catalog");
+    renderCatalog();
+  } catch (err) {
+    $("catalog-list").textContent = "";
+    showToast(err.message, true);
+  }
+}
+
+// Catalogs nest (parent_id); the course outlines inside a catalog are flat.
+// The modal is a drill-down: it shows one catalog level at a time, with a breadcrumb.
+function catalogPath(id) {
+  const byId = new Map((state.catalog?.catalogs || []).map((c) => [c.id, c]));
+  const path = [];
+  for (let c = byId.get(id); c && path.length < 50; c = byId.get(c.parent_id)) path.unshift(c);
+  return path;
+}
+
+function renderCatalog() {
+  const cat = state.catalog || { catalogs: [], courses: [] };
+  if (state.catalogAt && !cat.catalogs.some((c) => c.id === state.catalogAt)) state.catalogAt = 0;
+  const at = state.catalogAt || 0;
+  const have = new Set((state.dashboard?.courses || []).map((c) => String(c.topic || "").trim().toLowerCase()));
+  const path = catalogPath(at);
+  const countIn = (id) => {
+    const subs = cat.catalogs.filter((c) => c.parent_id === id);
+    return { subs: subs.length, courses: cat.courses.filter((c) => c.catalog_id === id).length };
+  };
+
+  $("catalog-crumbs").innerHTML =
+    `<button type="button" class="catalog-crumb" data-cat-open="0" ${at ? "" : 'aria-current="page"'}>All catalogs</button>` +
+    path
+      .map(
+        (c, i) =>
+          `<span aria-hidden="true">/</span><button type="button" class="catalog-crumb" data-cat-open="${c.id}" ${i === path.length - 1 ? 'aria-current="page"' : ""}>${escapeHtml(c.name)}</button>`,
+      )
+      .join("");
+
+  $("btn-catalog-course-new").classList.toggle("hidden", !at);
+  $("btn-catalog-del").classList.toggle("hidden", !at);
+  $("btn-catalog-new").textContent = at ? "+ Sub-catalog" : "+ New catalog";
+
+  const folders = cat.catalogs
+    .filter((c) => (c.parent_id ?? 0) === at)
+    .map((c) => {
+      const n = countIn(c.id);
+      return `<button type="button" class="catalog-folder" data-cat-open="${c.id}">
+        <strong>${escapeHtml(c.name)}</strong>
+        <span class="catalog-meta">${n.subs} catalogs · ${n.courses} courses</span>
+      </button>`;
+    })
+    .join("");
+
+  const card = (c) => {
+    const units = c.modules.reduce((n, m) => n + m.units.length, 0);
+    const added = have.has(c.topic.toLowerCase());
+    const mods = c.modules
+      .map((m) => `<li>${escapeHtml(m.name)}<ul>${m.units.map((u) => `<li>${escapeHtml(u)}</li>`).join("")}</ul></li>`)
+      .join("");
+    return `<article class="catalog-card">
+        <div class="catalog-card-head">
+          <div>
+            <h3>${escapeHtml(c.topic)}</h3>
+            <div class="catalog-meta">${c.modules.length} modules · ${units} units</div>
+          </div>
+          <div class="catalog-actions">
+            <button class="btn btn-ghost" type="button" data-cc-del="${c.id}" aria-label="Remove ${escapeHtml(c.topic)} from catalog">Remove</button>
+            <button class="btn btn-primary" type="button" data-cc-add="${c.id}" ${added ? "disabled" : ""}>${added ? "Added" : "Add"}</button>
+          </div>
+        </div>
+        ${c.goal ? `<p class="catalog-goal">${escapeHtml(c.goal)}</p>` : ""}
+        <details><summary>Show outline</summary><ol>${mods}</ol></details>
+      </article>`;
+  };
+  const cards = cat.courses.filter((c) => c.catalog_id === at).map(card).join("");
+
+  let body = "";
+  if (folders) body += `<div class="catalog-folders">${folders}</div>`;
+  body += cards;
+  if (!body) {
+    body = at
+      ? '<p class="catalog-empty">This catalog is empty. Add a course outline or a sub-catalog.</p>'
+      : '<p class="catalog-empty">No catalogs yet. Use "+ New catalog" to create the first one.</p>';
+  }
+  $("catalog-list").innerHTML = body;
+  renderSidebarCatalogs();
+}
+
+function parseCatalogOutline(text) {
+  const modules = [];
+  for (const raw of String(text || "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const unit = line.match(/^[-*\u2022]\s*(.+)$/);
+    if (unit) {
+      if (!modules.length) modules.push({ name: "Module 1", units: [] });
+      modules[modules.length - 1].units.push(unit[1].trim());
+    } else {
+      modules.push({ name: line, units: [] });
+    }
+  }
+  return modules.filter((m) => m.units.length);
+}
+
+function showCatalogForm(which) {
+  const forms = { catalog: "form-catalog", course: "form-catalog-course" };
+  for (const [k, id] of Object.entries(forms)) {
+    const open = k === which;
+    $(id).classList.toggle("hidden", !open);
+    if (k === "catalog") $("btn-catalog-new").setAttribute("aria-expanded", String(open));
+    else $("btn-catalog-course-new").setAttribute("aria-expanded", String(open));
+  }
+  $("cat-error").classList.add("hidden");
+  $("cc-error").classList.add("hidden");
+  if (which === "catalog") $("cat-name").focus();
+  else if (which === "course") $("cc-topic").focus();
+}
+
+function openCatalogAt(id) {
+  state.catalogAt = id;
+  showCatalogForm(null);
+  renderCatalog();
+}
+
+async function saveCatalog(e) {
+  e.preventDefault();
+  const btn = $("btn-catalog-save");
+  if (btn.disabled) return;
+  const name = $("cat-name").value.trim();
+  if (!name) {
+    $("cat-error").textContent = "Catalog name is required";
+    $("cat-error").classList.remove("hidden");
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const parent = state.catalogAt || "";
+    const res = await api("/api/catalog", {
+      method: "POST",
+      body: JSON.stringify({ name, ...(parent ? { parent_id: Number(parent) } : {}) }),
+    });
+    state.catalog.catalogs.push(res.catalog);
+    $("form-catalog").reset();
+    showCatalogForm(null);
+    renderCatalog();
+    showToast(`Catalog "${name}" created`);
+  } catch (err) {
+    $("cat-error").textContent = err.message;
+    $("cat-error").classList.remove("hidden");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function saveCatalogCourse(e) {
+  e.preventDefault();
+  const btn = $("btn-cc-save");
+  if (btn.disabled) return;
+  const fail = (msg) => {
+    $("cc-error").textContent = msg;
+    $("cc-error").classList.remove("hidden");
+  };
+  const topic = $("cc-topic").value.trim();
+  const modules = parseCatalogOutline($("cc-outline").value);
+  if (!topic) return fail("Course name is required");
+  if (!modules.length) return fail("Add at least one module with one unit");
+  btn.disabled = true;
+  try {
+    const res = await api(`/api/catalog/${state.catalogAt}/courses`, {
+      method: "POST",
+      body: JSON.stringify({ topic, goal: $("cc-goal").value.trim(), modules }),
+    });
+    state.catalog.courses.push(res.course);
+    $("form-catalog-course").reset();
+    showCatalogForm(null);
+    renderCatalog();
+    showToast(`"${topic}" saved to catalog`);
+  } catch (err) {
+    fail(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function deleteCatalogNode(id, btn) {
+  const cat = state.catalog;
+  const ids = new Set([id]);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const c of cat.catalogs) if (c.parent_id != null && ids.has(c.parent_id) && !ids.has(c.id)) ids.add(c.id), (grew = true);
+  }
+  const inside = cat.courses.filter((c) => ids.has(c.catalog_id)).length;
+  const subs = ids.size - 1;
+  if ((inside || subs) && !confirm(`Delete this catalog with ${subs} inner catalog(s) and ${inside} course outline(s)? Your own courses are not touched.`)) return;
+  btn.disabled = true;
+  try {
+    await api(`/api/catalog/${id}`, { method: "DELETE" });
+    cat.catalogs = cat.catalogs.filter((c) => !ids.has(c.id));
+    cat.courses = cat.courses.filter((c) => !ids.has(c.catalog_id));
+    renderCatalog();
+  } catch (err) {
+    btn.disabled = false;
+    showToast(err.message, true);
+  }
+}
+
+async function deleteCatalogCourse(id, btn) {
+  btn.disabled = true;
+  try {
+    await api(`/api/catalog/courses/${id}`, { method: "DELETE" });
+    state.catalog.courses = state.catalog.courses.filter((c) => c.id !== id);
+    renderCatalog();
+  } catch (err) {
+    btn.disabled = false;
+    showToast(err.message, true);
+  }
+}
+
+async function addCatalogCourse(id, btn) {
+  const c = (state.catalog?.courses || []).find((x) => x.id === id);
+  if (!c || btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "Adding...";
+  try {
+    const res = await api("/api/courses", {
+      method: "POST",
+      body: JSON.stringify({
+        topic: c.topic,
+        goal: c.goal,
+        auto_generate: false,
+        modules: c.modules.map((m) => ({ name: m.name, units: m.units.map((name) => ({ name })) })),
+      }),
+    });
+    closeModal("modal-catalog");
+    try {
+      await loadDashboard();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+    showToast(`Course "${res.course.topic}" added`);
+    await openCourse(res.course.slug);
+    if (state.currentCourse?.slug === res.course.slug) openDiagnostic(res.course.slug, res.course.topic);
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = "Add";
+    showToast(err.message, true);
+  }
+}
+
 // ---------- Modals ----------
 
 function openCreateModal(presetParentSlug = null) {
@@ -2999,7 +3435,7 @@ async function restoreBackup(name) {
 
 function resetAfterRestore() {
   $("modal-settings").dataset.busy = "0";
-  ["modal-settings", "modal-course-edit", "modal-diagnostic", "modal-create"].forEach((id) => {
+  ["modal-settings", "modal-course-edit", "modal-diagnostic", "modal-create", "modal-catalog"].forEach((id) => {
     $(id)?.classList.add("hidden");
     if ($(id)) $(id).dataset.busy = "0";
   });
@@ -4374,6 +4810,61 @@ function bindEvents() {
     btn.addEventListener("click", () => setSettingsCategory(btn.dataset.settingsCat));
   });
   $("btn-dash-course").addEventListener("click", () => openCreateModal());
+  $("nav-catalog").addEventListener("click", () => openCatalogModal());
+  setupCatalogReorder();
+  $("sidebar-catalogs").addEventListener("click", (e) => {
+    const tg = e.target.closest("[data-sbcat-toggle]");
+    if (tg) {
+      const id = Number(tg.dataset.sbcatToggle);
+      if (state.openCatalogs.has(id)) {
+        state.openCatalogs.delete(id);
+      } else {
+        // Accordion: opening a catalog closes its siblings (and everything inside them).
+        const me = state.catalog.catalogs.find((c) => c.id === id);
+        for (const sib of state.catalog.catalogs) {
+          if (sib.id !== id && (sib.parent_id ?? null) === (me?.parent_id ?? null)) state.openCatalogs.delete(sib.id);
+        }
+        state.openCatalogs.add(id);
+      }
+      renderSidebarCatalogs();
+      return;
+    }
+    const ad = e.target.closest("[data-sbcat-add]");
+    if (!ad) return;
+    const c = (state.catalog?.courses || []).find((x) => x.id === Number(ad.dataset.sbcatAdd));
+    if (!c) return;
+    const have = (state.dashboard?.courses || []).find((x) => String(x.topic || "").trim().toLowerCase() === c.topic.trim().toLowerCase());
+    if (have) openCourse(have.slug);
+    else if (!sbAdding.has(c.id)) {
+      sbAdding.add(c.id);
+      addCatalogCourse(c.id, {}).finally(() => sbAdding.delete(c.id));
+    }
+  });
+  $("catalog-list").addEventListener("click", (e) => {
+    const t = (sel) => e.target.closest(sel);
+    let el;
+    if ((el = t("[data-cc-add]"))) addCatalogCourse(Number(el.dataset.ccAdd), el);
+    else if ((el = t("[data-cc-del]"))) deleteCatalogCourse(Number(el.dataset.ccDel), el);
+    else if ((el = t("[data-cat-open]"))) openCatalogAt(Number(el.dataset.catOpen));
+  });
+  $("catalog-crumbs").addEventListener("click", (e) => {
+    const el = e.target.closest("[data-cat-open]");
+    if (el) openCatalogAt(Number(el.dataset.catOpen));
+  });
+  $("btn-catalog-del").addEventListener("click", async (e) => {
+    const id = state.catalogAt;
+    const parent = state.catalog.catalogs.find((c) => c.id === id)?.parent_id ?? 0;
+    await deleteCatalogNode(id, e.currentTarget);
+    if (!state.catalog.catalogs.some((c) => c.id === id)) openCatalogAt(parent);
+  });
+  $("btn-catalog-new").addEventListener("click", () => showCatalogForm($("form-catalog").classList.contains("hidden") ? "catalog" : null));
+  $("btn-catalog-course-new").addEventListener("click", () =>
+    showCatalogForm($("form-catalog-course").classList.contains("hidden") ? "course" : null),
+  );
+  $("btn-catalog-cancel").addEventListener("click", () => showCatalogForm(null));
+  $("btn-cc-cancel").addEventListener("click", () => showCatalogForm(null));
+  $("form-catalog").addEventListener("submit", saveCatalog);
+  $("form-catalog-course").addEventListener("submit", saveCatalogCourse);
   $("btn-dash-onboard").addEventListener("click", openOnboardingModal);
   $("btn-export-anki").addEventListener("click", downloadAnkiCsv);
   bindDataEvents();
@@ -4939,7 +5430,7 @@ async function init() {
   // Server (SQLite) wins when it has values; failure keeps the cache.
   if (await prefs.load()) applyAllPrefs();
   try {
-    await Promise.all([loadProviders(), loadDashboard()]);
+    await Promise.all([loadProviders(), loadDashboard(), loadCatalog()]);
   } catch (err) {
     showToast(`Failed to connect to server: ${err.message}`, true);
   }

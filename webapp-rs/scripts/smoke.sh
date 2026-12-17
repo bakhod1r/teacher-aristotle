@@ -117,6 +117,39 @@ code, _ = call("PATCH", f"/api/courses/{slug}/messages/999999", {"content": "  "
 check("editing to an empty text is 400", code == 400, code)
 code, _ = call("POST", f"/api/courses/{slug}/messages/999999/rewind")
 check("sending an unknown message again is 404", code == 404, code)
+code, r = call("POST", "/api/catalog", {"name": "Smoke A"})
+check("catalog can be created", code == 201 and r["catalog"]["id"] > 0, (code, r))
+cat_a = r["catalog"]["id"] if code == 201 else 0
+code, r = call("POST", "/api/catalog", {"name": "Smoke B"})
+cat_b = r["catalog"]["id"] if code == 201 else 0
+code, r = call("POST", "/api/catalog", {"name": "Inner", "parent_id": cat_a})
+cat_in = r["catalog"]["id"] if code == 201 else 0
+check("catalogs nest", code == 201 and r["catalog"]["parent_id"] == cat_a, (code, r))
+code, _ = call("POST", "/api/catalog", {"name": "  "})
+check("catalog without a name is 400", code == 400, code)
+code, r = call("POST", f"/api/catalog/{cat_a}/courses", {"topic": "Smoke outline", "modules": [{"name": "M1", "units": ["U1", "U2"]}]})
+check("outline can be added to a catalog", code == 201, (code, r))
+code, r = call("POST", f"/api/catalog/{cat_a}/courses", {"topic": "No units", "modules": []})
+check("outline without units is 400", code == 400, code)
+code, r = call("GET", "/api/catalog")
+order = [c["id"] for c in r["catalogs"] if c["parent_id"] is None and c["id"] in (cat_a, cat_b)]
+check("catalogs list in creation order", order == [cat_a, cat_b], order)
+code, _ = call("POST", "/api/catalog/reorder", {"ids": [cat_b, cat_a]})
+check("catalogs can be reordered", code == 200, code)
+code, r = call("GET", "/api/catalog")
+order = [c["id"] for c in r["catalogs"] if c["parent_id"] is None and c["id"] in (cat_a, cat_b)]
+check("reordered catalogs keep the new order", order == [cat_b, cat_a], order)
+code, _ = call("POST", "/api/catalog/reorder", {"ids": [cat_a, cat_in]})
+check("reordering catalogs with different parents is 400", code == 400, code)
+code, _ = call("POST", "/api/catalog/reorder", {"ids": [cat_a, cat_a]})
+check("reordering with a duplicate id is 400", code == 400, code)
+code, _ = call("DELETE", f"/api/catalog/{cat_a}")
+check("deleting a catalog works", code == 200, code)
+code, r = call("GET", "/api/catalog")
+check("deleting a catalog removes what is inside it", not any(c["id"] in (cat_a, cat_in) for c in r["catalogs"]) and not r["courses"], r)
+code, _ = call("DELETE", f"/api/catalog/{cat_b}")
+code, _ = call("DELETE", "/api/catalog/999999")
+check("deleting an unknown catalog is 404", code == 404, code)
 adv = None
 for kind in ["check", "check", "apply", "review", "review", "edge", "teachback", "review", "review", "review"]:
     r = score("1.1", "fast", kind=kind)

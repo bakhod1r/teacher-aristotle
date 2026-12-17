@@ -297,6 +297,95 @@ async fn api_set_prefs(State(st): State<SharedState>, Json(body): Json<Value>) -
 
 // ---------- Courses ----------
 
+/// Catalog tree: nested catalogs (flat list with `parent_id`) and the course outlines inside them.
+async fn api_catalog(State(st): State<SharedState>) -> Json<Value> {
+    Json(st.db.catalog_list())
+}
+
+fn clean_text(body: &Value, key: &str, max: usize) -> String {
+    body.get(key).and_then(|v| v.as_str()).unwrap_or("").trim().chars().take(max).collect()
+}
+
+async fn api_catalog_create(State(st): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let name = clean_text(&body, "name", 80);
+    if name.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Catalog name is required");
+    }
+    let parent = body.get("parent_id").and_then(|v| v.as_i64());
+    match st.db.catalog_create(&name, parent) {
+        Ok(c) => (StatusCode::CREATED, Json(json!({ "catalog": c }))).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// Body: `{ "ids": [3, 1, 4] }` — sibling catalogs in their new order.
+async fn api_catalog_reorder(State(st): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let ids: Vec<i64> = body
+        .get("ids")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+        .unwrap_or_default();
+    match st.db.catalog_reorder(&ids) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_catalog_delete(State(st): State<SharedState>, AxumPath(id): AxumPath<i64>) -> Response {
+    match st.db.catalog_delete(id) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Catalog not found"),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// Adds a course outline to a catalog. `modules` is `[{ "name": str, "units": [str] }]`.
+async fn api_catalog_course_add(
+    State(st): State<SharedState>,
+    AxumPath(id): AxumPath<i64>,
+    Json(body): Json<Value>,
+) -> Response {
+    let topic = clean_text(&body, "topic", 120);
+    if topic.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Course name is required");
+    }
+    let mut modules = Vec::new();
+    for m in body.get("modules").and_then(|v| v.as_array()).into_iter().flatten().take(30) {
+        let name = clean_text(m, "name", 120);
+        let units: Vec<String> = m
+            .get("units")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|u| u.as_str())
+            .map(|u| u.trim().chars().take(200).collect::<String>())
+            .filter(|u| !u.is_empty())
+            .take(40)
+            .collect();
+        if !name.is_empty() && !units.is_empty() {
+            modules.push(json!({ "name": name, "units": units }));
+        }
+    }
+    if modules.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Add at least one module with one unit");
+    }
+    match st
+        .db
+        .catalog_course_add(id, &topic, &clean_text(&body, "goal", 300), &Value::Array(modules))
+    {
+        Ok(c) => (StatusCode::CREATED, Json(json!({ "course": c }))).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_catalog_course_delete(State(st): State<SharedState>, AxumPath(id): AxumPath<i64>) -> Response {
+    match st.db.catalog_course_delete(id) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Catalog course not found"),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 async fn api_list_courses(State(st): State<SharedState>) -> Json<Value> {
     Json(json!({ "courses": st.db.list_courses() }))
 }
@@ -1373,6 +1462,11 @@ async fn main() {
         .route("/api/providers", get(api_providers))
         .route("/api/settings", post(api_settings))
         .route("/api/prefs", get(api_get_prefs).post(api_set_prefs))
+        .route("/api/catalog", get(api_catalog).post(api_catalog_create))
+        .route("/api/catalog/reorder", post(api_catalog_reorder))
+        .route("/api/catalog/{id}", delete(api_catalog_delete))
+        .route("/api/catalog/{id}/courses", post(api_catalog_course_add))
+        .route("/api/catalog/courses/{id}", delete(api_catalog_course_delete))
         .route("/api/courses", get(api_list_courses).post(api_create_course))
         .route(
             "/api/courses/{slug}",

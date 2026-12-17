@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+Added:
+- Catalog. A "Catalog" button in the sidebar opens catalogs you create yourself. You open one
+  catalog at a time and move with a breadcrumb; new catalogs and outlines are created in the
+  catalog you are in, so there are no parent pickers. Catalogs nest inside each other; course outlines (modules and units) are saved inside a catalog and do not
+  nest. "Add" on an outline creates a course from it, then starts the level check. Deleting a
+  catalog deletes the catalogs and outlines inside it, never your own courses.
+- Sidebar shows a "Catalogs" section above "Courses": nested folders with their outlines.
+  Click an outline to add it as a course, or to open it if it is already added.
+- Sidebar catalogs are an accordion (opening one closes its siblings) and show the number of
+  outlines and the average progress of the added courses inside. The old "Courses" list is hidden.
+- Reorder catalogs by dragging them in the sidebar, or with Alt+Up / Alt+Down on a focused
+  catalog. Only catalogs with the same parent can be reordered; the order is saved.
+- API: `POST /api/catalog/reorder` with `{ "ids": [...] }`; `GET/POST /api/catalog`, `DELETE /api/catalog/{id}`, `POST /api/catalog/{id}/courses`,
+  `DELETE /api/catalog/courses/{id}`.
+
 ## 0.6.4 - 2026-12-16
 
 Added:
